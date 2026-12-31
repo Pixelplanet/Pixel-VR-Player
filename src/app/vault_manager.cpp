@@ -393,6 +393,9 @@ void VaultManager::encryptLeftovers() {
             {
                 std::lock_guard<std::mutex> sg(migMu_);
                 settle.swap(settle_);
+                // (Inside the same lock as the swap: no window where a batch is neither queued nor
+                // running — storingDownloads() must not look idle in between.)
+                settling_ = !settle.empty();
             }
             migDone_ = 0;
             migTotal_ = static_cast<int>(settle.size());
@@ -401,6 +404,7 @@ void VaultManager::encryptLeftovers() {
                 passFiles += settleOne(src, root, stop);
                 ++migDone_;
             }
+            settling_ = false;
             std::vector<fs::path> plain;
             std::error_code ec;
             for (auto it = fs::recursive_directory_iterator(root, ec); !ec && it != fs::recursive_directory_iterator();
@@ -450,6 +454,16 @@ void VaultManager::encryptLeftovers() {
         }
         if (passFiles > 0) VAULT_LOG(INFO, "Vault: encryption pass finished (%d files)", passFiles);
     });
+}
+
+bool VaultManager::storingDownloads() {
+    // (Locked: the pass stops and the plain copies go with .incoming at the next unlock either way —
+    // no key, nothing left to wait for.)
+    if (!unlocked_.load()) return false;
+    // The lock first, then both flags: the pass swaps the list and sets settling_ under the same
+    // lock, so no window looks idle while a batch is neither queued nor running.
+    std::lock_guard<std::mutex> g(migMu_);
+    return settling_.load() || !settle_.empty();
 }
 
 void VaultManager::settleDownload(const std::string& path) {

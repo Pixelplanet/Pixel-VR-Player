@@ -138,6 +138,10 @@ public:
     // Encryption (docs: src/app/vault_crypto.hpp). Plain files found in the vault are encrypted in the
     // background after unlocking; progress for the UI.
     bool migrating() const { return migrating_.load(); }
+    // A finished download is being encrypted into the vault, or waits for the pass: the player must
+    // not close now — stopping the pass would leave its plain copies in the download folder, and
+    // they go with it at the next unlock.
+    bool storingDownloads();
     int migrationDone() const { return migDone_.load(); }
     int migrationTotal() const { return migTotal_.load(); }
     std::string recoveryFile() const;  // where the unlock combination is written down (user request)
@@ -188,6 +192,7 @@ private:
     std::mutex migMu_;
     bool migAgain_ = false;             // asked again while a pass ran: walk the vault once more
     std::vector<std::string> settle_;   // finished vault-share downloads waiting to be encrypted
+    std::atomic<bool> settling_{false}; // the pass is encrypting the settle_ list right now
     // One finished download (file or folder) encrypted into `root`; returns the files it held.
     int settleOne(const std::string& src, const std::string& root, const std::function<bool()>& stop);
     mutable std::mutex cfgMu_;          // vault.conf writes (frame thread and the FileOps worker)

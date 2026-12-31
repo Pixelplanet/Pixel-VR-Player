@@ -19,8 +19,9 @@ constexpr int kMaxFixedTabs = 4;
 constexpr int kMaxTabs = kMaxFixedTabs + kMaxShortcuts;
 
 // Hover ids: 0 Files, 1 Downloads, 2 Settings, 3..8 sections, 9 Lock Vault, 10.. shortcuts, 20.. their
-// Incog badges, 30 / 31 the seventh / eighth section, 32 Music.
+// Incog badges, 30 / 31 the seventh / eighth section, 32 Music, 40 the Close Player power button.
 constexpr int kFilesId = 0, kDownloadsId = 1, kSettingsId = 2, kMusicId = 32;
+constexpr int kPowerId = 40;
 constexpr int kShortcutIdBase = 10;
 constexpr int kShortcutIncogIdBase = 20;
 

@@ -110,6 +110,7 @@ shimhub  | pool | 0 | 30  | 900  | 2 | 650 | 1 | 0 | $BIN/music_shimmer_test --h
 shimhead | pool | 0 | 62  | 900  | 2 | 850 | 18 | 0 | $BIN/music_shimmer_test --headers {W}
 shimlook | pool | 0 | 48  | 900  | 2 | 1300 | 73 | 0 | $BIN/music_shimmer_test --lookaround {W}
 shimset  | pool | 0 | 40  | 900  | 2 | 650 | 48 | 0 | $BIN/music_shimmer_test --settings {W}
+shimdl   | pool | 1 | 10  | 300  | 1 | 650 | 7 | 0 | $BIN/music_shimmer_test --downloads {W}
 slide    | pool | 0 | 95  | 1500 | 2 | 800 | 1 | 0 | $BIN/slide_change_test {W}
 shimlib  | pool | 0 | 70  | 900  | 2 | 650 | 1 | 0 | $BIN/music_shimmer_test --library {W}
 shimfish | pool | 0 | 300 | 1500 | 2 | 900 | 100 | 0 | $BIN/music_shimmer_test --fisheye {W}

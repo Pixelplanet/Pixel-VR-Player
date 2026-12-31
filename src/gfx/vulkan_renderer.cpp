@@ -678,19 +678,42 @@ inline CardLayout browserCard(VulkanRenderer::BrowserViewMode mode, int slot) {
     return lay;
 }
 
-// Downloads job cards and footer buttons.
-constexpr int kMaxDownloadCards = 4;
-inline UiRect downloadCard(int visIdx) {
-    return {0.205f, 0.24f - 0.175f * static_cast<float>(visIdx), 0.65f, 0.075f};
+// Downloads list rows. A job's row is the card as it was; a folder's open files are slim rows
+// under it, indented on the left. Only the rows that fit between kDlListTop and kDlListBottom are
+// drawn and pointed at (a folder of 1000 files scrolls); the gap above a row separates it from the
+// row before (never above the first drawn one).
+constexpr float kDlListTop = 0.315f, kDlListBottom = -0.360f;
+constexpr float kDlJobHalfH = 0.075f, kDlFileHalfH = 0.030f;
+constexpr float kDlJobGap = 0.025f, kDlFileGap = 0.008f;
+inline float dlRowHalfH(bool file) { return file ? kDlFileHalfH : kDlJobHalfH; }
+inline float dlRowGap(bool file) { return file ? kDlFileGap : kDlJobGap; }
+// A row's card: file rows indented (their left edge 6 cm right of a job card's), same right edge.
+inline UiRect dlRowRect(bool file, float cy) {
+    return file ? UiRect{0.235f, cy, 0.62f, kDlFileHalfH} : UiRect{0.205f, cy, 0.65f, kDlJobHalfH};
 }
-// Per-job buttons on the right of a card: 0 = pause/resume (or Play when
-// done), 1 = cancel/remove.
-inline UiRect downloadJobButton(int visIdx, int which) {
-    const UiRect c = downloadCard(visIdx);
-    // Covers the round button plus its caption underneath.
-    return {which == 0 ? 0.665f : 0.790f, c.cy, which == 0 ? 0.060f : 0.050f, 0.062f};
+// Per-row buttons on the right: 0 = pause/resume (or Play when done), 1 = cancel/remove/stop.
+// A job row's cover the round button plus its caption underneath; a file row's are small and
+// centred (no caption), in the same two columns.
+inline UiRect downloadJobButton(float cy, int which) {
+    return {which == 0 ? 0.665f : 0.790f, cy, which == 0 ? 0.060f : 0.050f, 0.062f};
 }
+inline UiRect downloadFileButton(float cy, int which) {
+    return {which == 0 ? 0.665f : 0.790f, cy, 0.032f, 0.030f};
+}
+// Whether a job row draws (and the laser hit-tests) its button `which`: the X always (Cancel /
+// Unqueue / Remove); the left one only for a state that has an action on it — Retry only when the
+// job can be retried (a stopped vault job whose files were stored has none: ui/downloads_model.hpp).
+inline bool downloadJobHasButton(const VulkanRenderer::DownloadItem& it, int which) {
+    if (which == 1) return true;
+    if (it.state == 2 || it.state == 3) return it.canRetry;
+    return it.state == 0 || it.state == 1;
+}
+// The expand arrow of a folder row: the icon well at its left end.
+inline UiRect downloadArrow(float cy) { return {-0.36f, cy, 0.060f, 0.048f}; }
 constexpr float kDownloadsFooterY = -0.44f;
+// The rail's Close Player button: the top row, right of the PIXEL VR name (its x is measured from
+// the name each frame, so the two never overlap).
+inline UiRect powerButton(float cx) { return {cx, kHeaderY, 0.026f, 0.026f}; }
 
 // List pages (the shortcut list): line slots from the top.
 constexpr float kListTop = 0.360f, kListPitch = 0.066f;
@@ -4144,8 +4167,10 @@ float VulkanRenderer::listLineY(int r, int layoutN) const {
 
 namespace {
 // A rail item's rectangle by its hover id (page: 0 Files, 1 Downloads, 2 Settings, 3 Music).
-bool railItemRect(int page, int id, UiRect& r) {
-    if ((id >= 0 && id <= hub_rail::kSettingsId) || id == hub_rail::kMusicId) {
+bool railItemRect(int page, int id, UiRect& r, float powerCx) {
+    if (id == hub_rail::kPowerId) {
+        r = hub::powerButton(powerCx);
+    } else if ((id >= 0 && id <= hub_rail::kSettingsId) || id == hub_rail::kMusicId) {
         const int pos = hub::gRail.posOf(id);
         if (pos < 0) return false;
         r = hub::mainTab(pos);
@@ -4232,20 +4257,105 @@ int VulkanRenderer::headerButtonAbove(const std::vector<int>& ids) const {
 std::vector<int> VulkanRenderer::downloadsShownJobs() const {
     std::vector<int> out;
     for (int i = 0; i < static_cast<int>(downloadJobs_.size()); ++i) {
-        if (downloadJobVisible(downloadJobs_[static_cast<std::size_t>(i)].state)) out.push_back(i);
+        if (downloadRowVisible(i)) out.push_back(i);
     }
     return out;
 }
 
-void VulkanRenderer::setDownloadsFocus(int job) {
-    if (job == downloadsFocus_) return;  // (the list is only scrolled when the focus moves)
-    downloadsFocus_ = job;
-    const std::vector<int> shown = downloadsShownJobs();
-    const auto it = std::find(shown.begin(), shown.end(), job);
-    if (it == shown.end()) return;
-    const int pos = static_cast<int>(it - shown.begin());
-    if (pos < downloadsFirst_) downloadsFirst_ = pos;
-    if (pos >= downloadsFirst_ + hub::kMaxDownloadCards) downloadsFirst_ = pos - hub::kMaxDownloadCards + 1;
+int VulkanRenderer::downloadsShownCount() const {
+    int n = 0;
+    for (int i = 0; i < static_cast<int>(downloadJobs_.size()); ++i) n += downloadRowVisible(i) ? 1 : 0;
+    return n;
+}
+
+void VulkanRenderer::downloadRowsShown(std::vector<DownloadRowVis>& out) const {
+    out.clear();
+    float y = hub::kDlListTop;  // the top edge of the next row's card
+    int shown = 0;
+    for (int i = 0; i < static_cast<int>(downloadJobs_.size()); ++i) {
+        if (!downloadRowVisible(i)) continue;
+        if (shown++ < downloadsFirst_) continue;
+        const DownloadItem& it = downloadJobs_[static_cast<std::size_t>(i)];
+        const bool file = it.file >= 0;
+        if (!out.empty()) y -= hub::dlRowGap(file);
+        const float halfH = hub::dlRowHalfH(file);
+        const float cy = y - halfH;
+        if (cy - halfH < hub::kDlListBottom) break;  // no room: only the rows that fit are drawn
+        const UiRect r = hub::dlRowRect(file, cy);
+        out.push_back({i, r.cx, r.cy, r.hw, r.hh});
+        y = cy - halfH;
+    }
+}
+
+int VulkanRenderer::downloadMaxFirst() const {
+    // Walking up from the last row, how many rows fill the list; the first of them is the last
+    // first-row that still shows a full list (the gap above a row counts once it is not the first).
+    const float bandH = hub::kDlListTop - hub::kDlListBottom;
+    float h = 0.0f;
+    int fit = 0;
+    bool lowerFile = false, haveLower = false;
+    for (int i = static_cast<int>(downloadJobs_.size()) - 1; i >= 0; --i) {
+        if (!downloadRowVisible(i)) continue;
+        const bool file = downloadJobs_[static_cast<std::size_t>(i)].file >= 0;
+        float add = 2.0f * hub::dlRowHalfH(file);
+        if (haveLower) add += hub::dlRowGap(lowerFile);
+        if (h + add > bandH) break;
+        h += add;
+        ++fit;
+        lowerFile = file;
+        haveLower = true;
+    }
+    return std::max(0, downloadsShownCount() - fit);
+}
+
+void VulkanRenderer::scrollDownloads(int delta) {
+    downloadsFirst_ = std::clamp(downloadsFirst_ + delta, 0, downloadMaxFirst());
+}
+
+void VulkanRenderer::setDownloadsFocus(int row) {
+    if (row == downloadsFocus_) return;  // (the list is only scrolled when the focus moves)
+    downloadsFocus_ = row;
+    // The focused row's place among the shown ones.
+    int pos = -1, s = 0;
+    for (int i = 0; i < static_cast<int>(downloadJobs_.size()); ++i) {
+        if (!downloadRowVisible(i)) continue;
+        if (i == row) { pos = s; break; }
+        ++s;
+    }
+    if (pos < 0) return;
+    if (pos < downloadsFirst_) {
+        downloadsFirst_ = pos;
+        return;
+    }
+    // Slide the window down until the focused row fits: one pass, dropping the top row whenever the
+    // rows in the window take more room than the list has (a long folder scrolls a row at a time).
+    const float bandH = hub::kDlListTop - hub::kDlListBottom;
+    struct WinRow {
+        float gap;   // the gap above this row (0 for the window's first row)
+        float h;     // its card's height
+    };
+    std::vector<WinRow> win;
+    float h = 0.0f;
+    std::size_t head = 0;
+    int first = downloadsFirst_;
+    s = -1;
+    for (int i = 0; i < static_cast<int>(downloadJobs_.size()); ++i) {
+        if (!downloadRowVisible(i)) continue;
+        ++s;
+        if (s < first || s > pos) continue;
+        const bool file = downloadJobs_[static_cast<std::size_t>(i)].file >= 0;
+        const float gap = (s > first) ? hub::dlRowGap(file) : 0.0f;
+        win.push_back({gap, 2.0f * hub::dlRowHalfH(file)});
+        h += gap + win.back().h;
+        while (h > bandH && head + 1 < win.size()) {
+            h -= win[head].gap + win[head].h;
+            ++head;
+            ++first;
+            h -= win[head].gap;   // the new first row has no gap above it
+            win[head].gap = 0.0f;
+        }
+    }
+    downloadsFirst_ = first;
 }
 
 bool VulkanRenderer::laserOnPanelTarget() const {
@@ -4254,6 +4364,7 @@ bool VulkanRenderer::laserOnPanelTarget() const {
            browserCrumbHovered_ >= 0 || settingsCrumbHovered_ >= 0 || hubCloseHovered_ ||
            settingsPagerHovered_ >= 0 || settingsHeaderHovered_ || settingsHovered_ >= 0 ||
            colorPickerZone_ >= 0 || downloadsHovered_ >= 0 || downloadsBtnHovered_ >= 0 ||
+           downloadsArrowHovered_ >= 0 ||
            actionMenuBtnHovered_ >= 0 || keyboardKeyHovered_ >= 0;
 }
 
@@ -4316,7 +4427,7 @@ bool VulkanRenderer::focusedElementCentre(float& x, float& y) const {
     if (!hubPanelVisible()) return false;
     if (hubNavZone_ == kNavRail) {
         UiRect r;
-        return railItemRect(page, hubNavId_, r) && at(r);
+        return railItemRect(page, hubNavId_, r, powerCx_) && at(r);
     }
     if (page == hub::kMusicPage && hubNavZone_ == kNavHeader) {
         if (!musicLib_.find(hubNavId_)) return false;
@@ -4339,11 +4450,12 @@ bool VulkanRenderer::focusedElementCentre(float& x, float& y) const {
         return false;
     }
     if (page == 1) {
-        const std::vector<int> shown = downloadsShownJobs();
-        const auto it = std::find(shown.begin(), shown.end(), downloadsFocus_);
-        if (it == shown.end()) return false;
-        const int v = static_cast<int>(it - shown.begin()) - downloadsFirst_;
-        return v >= 0 && v < hub::kMaxDownloadCards && at(hub::downloadCard(v));
+        std::vector<DownloadRowVis> rows;
+        downloadRowsShown(rows);
+        for (const DownloadRowVis& r : rows) {
+            if (r.row == downloadsFocus_) return at(UiRect{r.cx, r.cy, r.hw, r.hh});
+        }
+        return false;
     }
     if (page == 2) {
         // Settings' own section list on the rail, or the colour picker's control with the focus.
@@ -4473,6 +4585,7 @@ void VulkanRenderer::updatePointer() {
     downloadsHovered_ = -1;
     downloadsBtnHovered_ = -1;
     downloadsJobBtnHovered_ = -1;
+    downloadsArrowHovered_ = -1;
     actionMenuBtnHovered_ = -1;
     actionMenuInside_ = false;
     actionMenuCloseHovered_ = false;
@@ -4782,6 +4895,11 @@ void VulkanRenderer::updatePointer() {
 
             // Left navigation rail
             if (hx <= kRailRight) {
+                // The Close Player power button: the top row, right of the PIXEL VR name.
+                if (hub::powerButton(powerCx_).contains(hx, hyy, hub::kHitPad)) {
+                    browserSidebarHovered_ = hub_rail::kPowerId;
+                    break;
+                }
                 for (int s = 0; s < hub::mainTabCount(); ++s) {
                     if (s >= hub::fixedTabCount()) {
                         const int sc = s - hub::fixedTabCount();
@@ -4896,30 +5014,35 @@ void VulkanRenderer::updatePointer() {
                         }
                     }
                 } else {
-                    const int total = static_cast<int>(downloadJobs_.empty() ? downloadsRows_.size()
-                                                                             : downloadJobs_.size());
-                    int visIdx = 0;
-                    int skip = downloadJobs_.empty() ? 0 : downloadsFirst_;  // scrolled past (same as the drawing)
-                    for (int i = 0; i < total && visIdx < hub::kMaxDownloadCards; ++i) {
-                        if (!downloadJobs_.empty() && !downloadJobVisible(downloadJobs_[i].state)) {
-                            continue;
-                        }
-                        if (skip > 0) {
-                            --skip;
-                            continue;
-                        }
-                        if (hub::downloadCard(visIdx).contains(hx, hyy, hub::kHitPad)) {
-                            downloadsHovered_ = i;
-                            if (!downloadJobs_.empty()) {
-                                for (int b = 0; b < 2; ++b) {
-                                    if (hub::downloadJobButton(visIdx, b).contains(hx, hyy, 0.004f)) {
-                                        downloadsJobBtnHovered_ = b;
-                                    }
+                    // The rows as the drawing lays them out (only the ones that fit), so the laser
+                    // and the picture cannot disagree.
+                    std::vector<DownloadRowVis> rows;
+                    downloadRowsShown(rows);
+                    for (const DownloadRowVis& rv : rows) {
+                        const UiRect rect{rv.cx, rv.cy, rv.hw, rv.hh};
+                        if (!rect.contains(hx, hyy, hub::kHitPad)) continue;
+                        const int i = rv.row;
+                        downloadsHovered_ = i;
+                        const DownloadItem& it = downloadJobs_[static_cast<std::size_t>(i)];
+                        if (it.file >= 0) {
+                            // A file row: its small Pause / Resume and Stop buttons.
+                            for (int b = 0; b < 2; ++b) {
+                                if (hub::downloadFileButton(rect.cy, b).contains(hx, hyy, 0.004f)) {
+                                    downloadsJobBtnHovered_ = b;
                                 }
                             }
-                            break;
+                        } else {
+                            if (it.expandable && hub::downloadArrow(rect.cy).contains(hx, hyy, 0.004f)) {
+                                downloadsArrowHovered_ = i;
+                            }
+                            for (int b = 0; b < 2; ++b) {
+                                if (!hub::downloadJobHasButton(it, b)) continue;  // (as drawn)
+                                if (hub::downloadJobButton(rect.cy, b).contains(hx, hyy, 0.004f)) {
+                                    downloadsJobBtnHovered_ = b;
+                                }
+                            }
                         }
-                        ++visIdx;
+                        break;
                     }
                 }
             } else if (settingsVisible_) {
@@ -13663,6 +13786,28 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         // Brand emblem in top-left of rail
         drawUiElement(vpPanel, -0.835f, 0.455f, 0.024f, 0.024f, UiShape::Headset, accentTextCol);
 
+        // The Close Player power button: the top row, right of the PIXEL VR name (powerCx_ is
+        // measured from the name in drawRailText). Quiet at rest; its own glow under the laser or
+        // the button focus, and a small accent mark while a close is pending.
+        {
+            const UiRect pb = hub::powerButton(powerCx_);
+            const bool pHov = (browserSidebarHovered_ == hub_rail::kPowerId);
+            const bool pFocus = (hubNavZone_ == kNavRail && hubNavId_ == hub_rail::kPowerId && !actionMenu_.visible &&
+                                 !keyboardModal_.visible);
+            if (pHov || pFocus) {
+                tok::State ps;
+                ps.hover = pHov;
+                ps.focus = pFocus;
+                drawControl(vpPanel, pb, ps, tok::kRadiusM);
+            }
+            drawUiElement(vpPanel, pb.cx, pb.cy, 0.017f, 0.017f, UiShape::Power,
+                          (pHov || pFocus) ? themeTextCol : textSecondaryCol);
+            if (closePending_) {
+                drawUiElement(vpPanel, pb.cx + pb.hw * 0.75f, pb.cy + pb.hh * 0.75f, 0.006f, 0.006f,
+                              UiShape::RoundedBox, themeAccentCol, 1.0f);
+            }
+        }
+
         // Active primary section: 0=Files, 1=Downloads, 2=Settings, 3=Music
         const int activeMainTab = hubPage();
         const int activeTabId = hub::pageTabId(activeMainTab);
@@ -13794,7 +13939,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         const bool navFocusShown = !actionMenu_.visible && !keyboardModal_.visible;
         if (navFocusShown && hubNavZone_ == kNavRail) {
             UiRect r;
-            if (railItemRect(activeMainTab, hubNavId_, r)) drawNavFocus(r);
+            if (railItemRect(activeMainTab, hubNavId_, r, powerCx_)) drawNavFocus(r);
         }
 
         // Standardized, generously readable font scales across the entire Unified Spatial Hub
@@ -13821,6 +13966,11 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             float pixelW = 0.0f;
             withHeadingFont([&] { pixelW = measureString(brandSc, "PIXEL "); });
             drawFit(-0.795f + pixelW, 0.455f, 0.10f, brandSc, accentTextCol, "VR");
+            // The rail's power button goes right of the name: never over it, never past the rail's
+            // edge (the hit-test and the focus ring read powerCx_, so all three agree).
+            float vrW = 0.0f;
+            withHeadingFont([&] { vrW = measureString(brandSc, "VR"); });
+            powerCx_ = std::clamp(-0.795f + pixelW + std::min(vrW, 0.10f) + 0.036f, -0.560f, -0.516f);
             if (vaultUnlocked_) {
                 const UiRect lockR = hub::lockVaultButton(activeMainTab);
                 withHeadingFont([&] { drawFit(-0.800f, lockR.cy, 0.26f, scSub, themeTextCol, "Lock Vault"); });
@@ -14972,7 +15122,6 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
         // Page B: DOWNLOADS (Active Transfers & Queue Manager - Mockup #2)
         // ---------------------------------------------------------------------
         else if (downloadsVisible_) {
-            const int totalJobs = static_cast<int>(downloadJobs_.empty() ? downloadsRows_.size() : downloadJobs_.size());
             // Finished = the fixed success green (never the accent); Cancel / Remove = the danger red.
             const float* cardDoneBg = tok::kSuccess.tint.data();
             const float* cardDoneBord = tok::kSuccess.rim.data();
@@ -14982,34 +15131,33 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             constexpr float kBarRight = 0.47f;
             constexpr float kJobBtnR = 0.030f;     // round per-job buttons (circle radius)
             constexpr float kJobBtnLift = 0.014f;  // circle sits above its caption
+            constexpr float kFileBtnR = 0.020f;    // a file row's small buttons
 
-            // Visible jobs under the current filter, in card order.
-            std::vector<int> visJobs;
-            int dlShown = 0;  // all jobs the filter lets through
-            for (int i = 0; i < totalJobs; ++i) {
-                if (downloadJobs_.empty() || downloadJobVisible(downloadJobs_[i].state)) ++dlShown;
-            }
-            if (downloadJobs_.empty()) downloadsFirst_ = 0;
-            downloadsFirst_ = std::clamp(downloadsFirst_, 0, std::max(0, dlShown - hub::kMaxDownloadCards));  // jobs go away
-            for (int i = 0, skip = downloadsFirst_; i < totalJobs && static_cast<int>(visJobs.size()) < hub::kMaxDownloadCards; ++i) {
-                if (!downloadJobs_.empty() && !downloadJobVisible(downloadJobs_[i].state)) continue;
-                if (skip > 0) {
-                    --skip;
-                    continue;
-                }
-                visJobs.push_back(i);
-            }
-            drawScrollbar(vpPanel, 0.880f, -0.030f, 0.0035f, 0.345f, downloadsFirst_, hub::kMaxDownloadCards, dlShown);
-            // Which per-job buttons a job shows: 0 = pause/resume or Play, 1 = X.
-            auto jobHasButton = [](int state, int which) {
-                return which == 1 || state == 0 || state == 1 || state == 2 || state == 3;  // 2/3: Retry
+            // The rows the filter lets through that fit on the panel (rows go away: clamp the scroll).
+            downloadsFirst_ = std::clamp(downloadsFirst_, 0, downloadMaxFirst());
+            std::vector<DownloadRowVis> visRows;
+            downloadRowsShown(visRows);
+            drawScrollbar(vpPanel, 0.880f, -0.030f, 0.0035f, 0.345f, downloadsFirst_,
+                          static_cast<int>(visRows.size()), downloadsShownCount());
+            // Which per-job buttons a job shows: 0 = pause/resume or Play (Retry only when the job
+            // can be retried), 1 = X. Shared with the laser's hit-test (hub::downloadJobHasButton).
+            auto jobHasButton = [](const DownloadItem& it, int which) {
+                return hub::downloadJobHasButton(it, which);
+            };
+            // A file row's small buttons: Pause / Resume and Stop (a stopped file: only Resume).
+            auto fileHasButton = [](int fs, int which) {
+                if (fs == kDlFileStopped) return which == 0;
+                return fs == kDlFileWaiting || fs == kDlFileActive || fs == kDlFilePaused;
             };
 
-            for (int v = 0; v < static_cast<int>(visJobs.size()); ++v) {
-                const int i = visJobs[static_cast<std::size_t>(v)];
-                const UiRect card = hub::downloadCard(v);
-                const int state = downloadJobs_.empty() ? 0 : downloadJobs_[i].state;
-                const float prog = downloadJobs_.empty() ? 0.0f : std::clamp(downloadJobs_[i].progress, 0.0f, 1.0f);
+            for (int v = 0; v < static_cast<int>(visRows.size()); ++v) {
+                const int i = visRows[static_cast<std::size_t>(v)].row;
+                const DownloadItem& it = downloadJobs_[static_cast<std::size_t>(i)];
+                const UiRect card{visRows[static_cast<std::size_t>(v)].cx, visRows[static_cast<std::size_t>(v)].cy,
+                                  visRows[static_cast<std::size_t>(v)].hw, visRows[static_cast<std::size_t>(v)].hh};
+                const bool file = it.file >= 0;
+                const int state = it.state;
+                const float prog = std::clamp(it.progress, 0.0f, 1.0f);
                 // One accent card: the focused one (A acts on it; the laser moving onto a card focuses
                 // it). A card merely under the laser gets the neutral hover look.
                 const bool laserHov = (i == downloadsHovered_);
@@ -15017,7 +15165,9 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 tok::State st;
                 st.hover = laserHov;
                 st.focus = hov;
-                if (state == 1 && !hov && !laserHov) {
+                if (file) {
+                    drawControl(vpPanel, card, st, tok::kRadiusS, glassCardT.data());
+                } else if (state == 1 && !hov && !laserHov) {
                     // A finished job: the success tint; its rim goes strong when the accent is a green too.
                     drawBox(vpPanel, card.cx, card.cy, card.hw, card.hh, cardDoneBg, tok::kRadiusM,
                             accentLikeSuccess ? tok::kBorderStrong : tok::kBorderRest, cardDoneBord);
@@ -15025,11 +15175,45 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     drawControl(vpPanel, card, st, tok::kRadiusM, glassCardT.data());
                 }
 
-                // Left media icon box inside job card
+                if (file) {
+                    // A file row: its small Pause / Resume and Stop buttons (shared layout with the hit-test).
+                    for (int b = 0; b < 2; ++b) {
+                        if (!it.fileButtons || !fileHasButton(it.fileState, b)) continue;
+                        const UiRect r = hub::downloadFileButton(card.cy, b);
+                        const bool bHov = laserHov && downloadsJobBtnHovered_ == b;
+                        if (b == 1 && bHov) {
+                            drawSemantic(vpPanel, {r.cx, r.cy, kFileBtnR, kFileBtnR}, tok::kDanger, true, true, accentLikeDanger);
+                        } else {
+                            tok::State bs;
+                            bs.focus = bHov;  // pointed at only: the laser is its focus
+                            drawControl(vpPanel, {r.cx, r.cy, kFileBtnR, kFileBtnR}, bs);
+                        }
+                        const UiShape icon = (b == 1) ? UiShape::Close
+                                           : (it.fileState == kDlFilePaused || it.fileState == kDlFileStopped) ? UiShape::Play
+                                                                                                               : UiShape::Pause;
+                        drawUiElement(vpPanel, r.cx, r.cy, tok::kIconS * 0.8f, tok::kIconS * 0.8f, icon,
+                                      (b == 1 && bHov) ? tok::kLabelLight.data() : themeTextCol);
+                    }
+                    continue;
+                }
+
+                // Left media icon box inside job card; a folder's well is its expand arrow instead.
                 drawBox(vpPanel, -0.36f, card.cy, 0.060f, 0.048f, glassWellT.data(), tok::kRadiusS);
-                drawUiElement(vpPanel, -0.36f, card.cy, 0.020f, 0.020f,
-                              (state == 1) ? UiShape::Play : UiShape::Download,
-                              (state == 1) ? emeraldCol : accentTextCol);
+                if (it.expandable) {
+                    const bool aHov = (i == downloadsArrowHovered_);
+                    if (aHov) {
+                        tok::State as;
+                        as.focus = true;
+                        drawControl(vpPanel, {-0.36f, card.cy, 0.034f, 0.034f}, as);
+                    }
+                    drawUiElement(vpPanel, -0.36f, card.cy, 0.020f, 0.020f,
+                                  it.expanded ? UiShape::ChevronDown : UiShape::Chevron,
+                                  aHov ? themeTextCol : slateCol);
+                } else {
+                    drawUiElement(vpPanel, -0.36f, card.cy, 0.020f, 0.020f,
+                                  (state == 1) ? UiShape::Play : UiShape::Download,
+                                  (state == 1) ? emeraldCol : accentTextCol);
+                }
 
                 // Progress bar track
                 const float barHalfW = 0.5f * (kBarRight - kBarLeft);
@@ -15043,10 +15227,9 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 }
 
                 // Per-job buttons (shared layout with the hit-test)
-                if (downloadJobs_.empty()) continue;
                 for (int b = 0; b < 2; ++b) {
-                    if (!jobHasButton(state, b)) continue;
-                    const UiRect r = hub::downloadJobButton(v, b);
+                    if (!jobHasButton(it, b)) continue;
+                    const UiRect r = hub::downloadJobButton(card.cy, b);
                     const bool bHov = laserHov && downloadsJobBtnHovered_ == b;
                     if (b == 0 && state == 1) {
                         drawSemantic(vpPanel, {r.cx, r.cy, r.hw, tok::kCtlS}, tok::kSuccess, bHov, bHov, accentLikeSuccess);
@@ -15063,7 +15246,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     }
                     const UiShape icon = (b == 1) ? UiShape::Close
                                        : (state == 2 || state == 3) ? UiShape::Repeat
-                                       : (downloadJobs_[i].paused ? UiShape::Play : UiShape::Pause);
+                                       : (it.paused ? UiShape::Play : UiShape::Pause);
                     drawUiElement(vpPanel, r.cx, cy, tok::kIconS, tok::kIconS, icon,
                                   (b == 1 && bHov) ? tok::kLabelLight.data() : themeTextCol);
                 }
@@ -15097,38 +15280,39 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             drawCrumbText(dlCrumbs, 0.455f, scLarge, 0.15f);
             drawFit(0.20f, 0.455f, 0.66f, scDetail, slateCol, downloadsStatus_);
 
-            if (visJobs.empty()) {
+            if (visRows.empty()) {
                 drawFitCentered(kContentCx, 0.02f, 0.80f, scStd, slateCol,
                                 "No transfers in this view");
             }
-            for (int v = 0; v < static_cast<int>(visJobs.size()); ++v) {
-                const int i = visJobs[static_cast<std::size_t>(v)];
-                const UiRect card = hub::downloadCard(v);
-                std::string jName;
-                std::string jDet;
-                int state = 0;
-                float prog = 0.0f;
-                if (!downloadJobs_.empty()) {
-                    jName = downloadJobs_[i].label;
-                    jDet = downloadJobs_[i].detail;
-                    state = downloadJobs_[i].state;
-                    prog = std::clamp(downloadJobs_[i].progress, 0.0f, 1.0f);
-                } else if (i < static_cast<int>(downloadsRows_.size())) {
-                    jName = downloadsRows_[i];
+            for (int v = 0; v < static_cast<int>(visRows.size()); ++v) {
+                const int i = visRows[static_cast<std::size_t>(v)].row;
+                const DownloadItem& it = downloadJobs_[static_cast<std::size_t>(i)];
+                const UiRect card{visRows[static_cast<std::size_t>(v)].cx, visRows[static_cast<std::size_t>(v)].cy,
+                                  visRows[static_cast<std::size_t>(v)].hw, visRows[static_cast<std::size_t>(v)].hh};
+                const bool file = it.file >= 0;
+                const int state = it.state;
+                const float prog = std::clamp(it.progress, 0.0f, 1.0f);
+                if (file) {
+                    // A file row: its name indented, its size and state right-aligned before the buttons.
+                    drawFit(-0.36f, card.cy, 0.52f, scDetail, themeTextCol, it.label);
+                    const float* detCol = it.fileState == kDlFileDone ? emeraldCol
+                                         : it.fileState == kDlFileFailed ? tok::kWarning.text.data() : slateCol;
+                    const float w = std::min(measureString(scDetail, it.detail), 0.34f);
+                    drawFit(0.62f - w, card.cy, w + 0.01f, scDetail, detCol, it.detail);
+                    continue;
                 }
                 const float textMaxW = 0.86f;  // stops short of the per-job buttons
-                drawFit(-0.27f, card.cy + 0.028f, textMaxW, scSub, themeTextCol, jName);
+                drawFit(-0.27f, card.cy + 0.028f, textMaxW, scSub, themeTextCol, it.label);
                 drawFit(-0.27f, card.cy - 0.008f, textMaxW, scDetail,
-                        (state == 1) ? emeraldCol : slateCol, jDet);
+                        (state == 1) ? emeraldCol : slateCol, it.detail);
 
                 char pctBuf[16];
                 std::snprintf(pctBuf, sizeof(pctBuf), "%d%%", static_cast<int>(prog * 100.0f + 0.5f));
                 drawFit(kBarRight + 0.015f, card.cy - 0.038f, 0.09f, scBadge, themeTextCol, pctBuf);
 
-                if (downloadJobs_.empty()) continue;
                 for (int b = 0; b < 2; ++b) {
-                    if (!jobHasButton(state, b)) continue;
-                    const UiRect r = hub::downloadJobButton(v, b);
+                    if (!jobHasButton(it, b)) continue;
+                    const UiRect r = hub::downloadJobButton(card.cy, b);
                     if (b == 0 && state == 1) {
                         withHeadingFont([&] {
                             drawFitCentered(r.cx, r.cy, r.hw * 2.0f - 0.01f, scDetail,
@@ -15139,7 +15323,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                     const char* caption = (b == 1)
                         ? (state == 0 ? "Cancel" : (state == 4 ? "Unqueue" : "Remove"))
                         : (state == 2 || state == 3) ? "Retry"
-                        : (downloadJobs_[i].paused ? "Resume" : "Pause");
+                        : (it.paused ? "Resume" : "Pause");
                     drawFitCentered(r.cx, r.cy - 0.040f, r.hw * 2.0f + 0.02f, scBadge, slateCol, caption);
                 }
             }
@@ -17467,6 +17651,36 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             withHeadingFont([&] { drawFitCentered(iconX, cy, 0.024f, scCaption, dark, "!"); });
         }
         drawFitCentered(0.018f, cy, 2.0f * hw - 0.09f, toastSc, textCol, panelToast_);
+    }
+
+    // =========================================================================
+    // The pending-close note: a compact pill in the rail's bottom band, on every hub page (not over
+    // the keyboard or the share form). The band from the rail's lowest button (its floor is -0.515,
+    // which hub_rail.hpp keeps every rail item above) down to the panel's edge (-0.56) is free on
+    // every page, and a press there hit-tests no control — so the note covers nothing, and nothing
+    // hidden shows through it. It stays up while a toast shows (another band: the toast is the newer
+    // message, the note the standing one).
+    // =========================================================================
+    if (drawPanelUi && closeNoteShown() && textReady_ && uiPipeline_ != VK_NULL_HANDLE &&
+        (hubOpen || actionMenu_.visible) && !(actionMenu_.visible && actionMenu_.page == menupage::ShareEditor)) {
+        const float noteSc = scCaption;
+        const float cx = -0.695f;   // (the rail's centre, kRailCx)
+        const float cy = -0.5375f;  // (the middle of the free band, -0.56 .. -0.515)
+        // The pill grows with the text size, never out of the band (at 175 % the caption line is
+        // 0.0385 m, inside the 0.045 m band).
+        const float hh = std::clamp(0.5f * tok::kTextCaption * tScale + 0.005f, 0.014f, 0.021f);
+        const float hw = 0.185f;    // (within the rail's glass, -0.885 .. -0.505)
+        const float accent[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], 1.0f};
+        const float accentTxt[4] = {accentTextCol[0], accentTextCol[1], accentTextCol[2], 1.0f};
+        const float fill[4] = {glassControlT[0], glassControlT[1], glassControlT[2], 0.95f};
+        bindPipe(uiPipeline_);
+        drawBox(vpPanel, cx, cy, hw, hh, fill, tok::kRadiusPill, tok::kBorderRest, accent);
+        const float iconX = cx - hw + 0.024f;
+        drawUiElement(vpPanel, iconX, cy, tok::kIconS, tok::kIconS, UiShape::Power, accentTxt);
+        bindPipe(textPipeline_);
+        vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                textPipelineLayout_, 0, 1, &textSet_, 0, nullptr);
+        drawFitCentered(cx + 0.012f, cy, 2.0f * hw - 0.062f, noteSc, themeTextCol, closeNote_);
     }
 
     // Tracked controller 3D models (lit capsule), drawn before the laser/cursor.

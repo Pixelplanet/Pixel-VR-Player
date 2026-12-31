@@ -90,8 +90,10 @@ private:
 
 // Waits for a child process that writes `path` (a new file: remove an old one first) and trims the file
 // meanwhile; waitpid's status. A child faster than the disk is held (SIGSTOP) until the disk is close
-// again. userPaused(): it is paused on purpose and must not be let go here.
-inline int waitForWriter(pid_t pid, const std::string& path, const std::function<bool()>& userPaused = {}) {
+// again. userPaused(): it is paused on purpose and must not be let go here. abort(): asked every pass;
+// when it fires the child is killed (SIGKILL) and reaped here, and the status is its own.
+inline int waitForWriter(pid_t pid, const std::string& path, const std::function<bool()>& userPaused = {},
+                         const std::function<bool()>& abort = {}) {
     constexpr uint64_t kHoldAbove = 128u << 20, kGoOnBelow = 32u << 20;
     const int child = static_cast<int>(::syscall(SYS_pidfd_open, pid, 0));  // (wakes at its end)
     int status = 0;
@@ -99,6 +101,12 @@ inline int waitForWriter(pid_t pid, const std::string& path, const std::function
     bool held = false;
     PageTrim trim;
     for (;;) {
+        if (abort && abort()) {
+            ::kill(pid, SIGKILL);
+            while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+            }
+            break;
+        }
         const pid_t r = ::waitpid(pid, &status, WNOHANG);
         if (r == pid || (r < 0 && errno != EINTR)) break;
         if (fd < 0) fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -121,7 +129,9 @@ inline int waitForWriter(pid_t pid, const std::string& path, const std::function
         if (more) continue;
         if (child >= 0) {
             pollfd p{child, POLLIN, 0};
-            ::poll(&p, 1, 50);
+            // (10 ms, not 50: a pause or stop on the file's own row is read here, and 50 ms is a
+            // visible lag: at loopback speed a whole small file can finish inside it.)
+            ::poll(&p, 1, 10);
         } else {
             ::usleep(3000);
         }

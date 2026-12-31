@@ -1,5 +1,6 @@
 #include "ui/browser.hpp"
 
+#include "ui/downloads_model.hpp"
 #include "util/file_copy.hpp"
 #include "util/sdcard.hpp"
 #include "app/file_ops.hpp"
@@ -1532,8 +1533,7 @@ int Browser::reconcileVaultDownloads() {
             break;
         }
         if (bad != 0) {
-            j.state = 2;
-            j.error = destError(bad);
+            failJob(j, destError(bad));
             ++n;
         } else {
             j.localPath = target;  // (nothing lost: not counted)
@@ -2249,9 +2249,10 @@ void Browser::startDownload(const std::string& uri, const std::string& nameIn,
     const std::string destDir = fs::path(targetPath).parent_path().string();
 
     if (removableMissing(destDir, true)) {  // the chosen folder is on a drive that is not inserted
-        DownloadJob j{name, targetPath, uri, 2, 0, 0, isDir};
-        j.error = "SD card removed";
+        DownloadJob j{name, targetPath, uri, 0, 0, 0, isDir};
+        failJob(j, "SD card removed");
         j.intoVault = intoVault;
+        j.id = ++dlJobSerial_;
         dlJobs_.push_back(j);
         status_ = "Download failed: SD card removed";
         return;
@@ -2261,6 +2262,7 @@ void Browser::startDownload(const std::string& uri, const std::string& nameIn,
         dlQueue_.push_back({uri, name, targetPath, isDir, intoVault});
         DownloadJob j{name, targetPath, uri, 4, 0, 0, isDir};
         j.intoVault = intoVault;
+        j.id = ++dlJobSerial_;
         dlJobs_.push_back(j);
         status_ = "Added to download queue: " + name;
         PIXELVR_LOG_INFO("Added to download queue: %s",
@@ -2305,6 +2307,23 @@ void Browser::startDownloadFile(const std::string& uri, const std::string& local
     dlKeepFinished_.store(false);
     dlSkippedBytes_.store(0);
     skippedSeen_ = 0;
+    // (A single file has no file rows: clear any folder list a previous download left.)
+    {
+        std::lock_guard<std::mutex> lk(dlFilesMutex_);
+        dlFiles_.clear();
+        dlListing_ = false;
+        dlListFailed_ = false;
+    }
+    dlFilesSerial_.fetch_add(1);
+    dlFilesShownSerial_ = 0;
+    dlCurIndex_.store(-1);
+    dlCurCmd_.store(0);
+    dlCurCmdFile_.store(-1);
+    dlStopMode_.store(0);
+    dlVaultSettled_.store(false);
+    dlRunFilesDone_.store(0);
+    dlWritten_.clear();
+    dlMadeDirs_.clear();
     dlActive_.store(true);
     status_ = "Downloading " + dlName_ + " ...";
     PIXELVR_LOG_INFO("Download file: %s", log::shown(dlQuiet_.load() ? "(private)" : uri + " -> " + local).c_str());
@@ -2325,6 +2344,7 @@ void Browser::startDownloadFile(const std::string& uri, const std::string& local
     } else {
         DownloadJob nj{dlName_, local, uri, 0, 0, 0, false};
         nj.intoVault = intoVault;
+        nj.id = ++dlJobSerial_;
         dlJobs_.push_back(nj);
         dlActiveJob_ = static_cast<int>(dlJobs_.size()) - 1;
         if (dlJobs_.size() > 16) {
@@ -2365,6 +2385,15 @@ void Browser::startDownloadFile(const std::string& uri, const std::string& local
         bool loginFailed = creds.loginBlocked(uri);
         if (!loginFailed) {
             std::lock_guard<std::mutex> smb(smbGlobalLock());
+            // Initialise libsmbclient here too: this download can be the first SMB use in the process
+            // (an uninitialised libsmbclient crashes inside smbc_stat).
+            if (!ensure_smb()) {
+                PIXELVR_LOG_WARN("Download: SMB unavailable");
+                dlOk_.store(false);
+                dlDone_.store(true);
+                dlActive_.store(false);
+                return;
+            }
             errno = 0;
             if (smbc_stat(smbUrl(uri).c_str(), &st) == 0) {
                 total = static_cast<long long>(st.st_size);
@@ -2473,7 +2502,8 @@ void Browser::startDownloadFile(const std::string& uri, const std::string& local
 // Samba's own smbclient (same stack as our libsmbclient) so guest access matches.
 // NOTE: posix_spawn (not fork) — forking a multithreaded process can deadlock.
 // `quiet`: a private download (nothing about it in the log).
-int Browser::spawnCurl(const std::string& uri, const std::string& local, bool quiet) {
+// `resume`: reget instead of get (appends to `local`; the caller checked size and mtime first).
+int Browser::spawnCurl(const std::string& uri, const std::string& local, bool quiet, bool resume) {
     std::string rest = uri;
     if (rest.rfind("smb://", 0) == 0) rest = rest.substr(6);
     const std::size_t s1 = rest.find('/');
@@ -2484,7 +2514,7 @@ int Browser::spawnCurl(const std::string& uri, const std::string& local, bool qu
     const std::string share = rest.substr(s1 + 1, s2 - s1 - 1);
     const std::string service = "//" + rest.substr(0, s2);
     const std::string remote = rest.substr(s2 + 1);
-    std::string cmd = "get \"";
+    std::string cmd = resume ? "reget \"" : "get \"";
     cmd += remote;
     cmd += "\" \"";
     cmd += local;
@@ -2602,6 +2632,7 @@ void Browser::startDownloadFolder(const std::string& uri,
     if (dlThread_.joinable()) dlThread_.join();
     // (Its thread reads this: set while no download thread runs.)
     dlQuiet_.store(intoVault || VaultManager::isPrivatePath(uri) || VaultManager::isPrivatePath(destDir));
+    dlIntoVault_.store(intoVault);
     dlDone_.store(false);
     dlOk_.store(false);
     dlBytes_.store(0);
@@ -2631,6 +2662,23 @@ void Browser::startDownloadFolder(const std::string& uri,
     dlKeepFinished_.store(false);
     dlSkippedBytes_.store(0);
     skippedSeen_ = 0;
+    // The file list and the per-file controls start empty (the thread fills the list as it walks).
+    {
+        std::lock_guard<std::mutex> lk(dlFilesMutex_);
+        dlFiles_.clear();
+        dlListing_ = false;
+        dlListFailed_ = false;
+    }
+    dlFilesSerial_.fetch_add(1);
+    dlFilesShownSerial_ = 0;
+    dlCurIndex_.store(-1);
+    dlCurCmd_.store(0);
+    dlCurCmdFile_.store(-1);
+    dlStopMode_.store(0);
+    dlVaultSettled_.store(false);
+    dlRunFilesDone_.store(0);
+    dlWritten_.clear();
+    dlMadeDirs_.clear();
     int existingIdx = -1;
     for (std::size_t i = 0; i < dlJobs_.size(); ++i) {
         if (dlJobs_[i].uri == uri && (dlJobs_[i].state == 4 || dlJobs_[i].state == 0)) {
@@ -2647,6 +2695,7 @@ void Browser::startDownloadFolder(const std::string& uri,
     } else {
         DownloadJob nj{dlName_, destDir, uri, 0, 0, 0, true};
         nj.intoVault = intoVault;
+        nj.id = ++dlJobSerial_;
         dlJobs_.push_back(nj);
         dlActiveJob_ = static_cast<int>(dlJobs_.size()) - 1;
         if (dlJobs_.size() > 16) {
@@ -2661,6 +2710,15 @@ void Browser::startDownloadFolder(const std::string& uri,
             }
         }
     }
+    if (dlActiveJob_ >= 0 && dlActiveJob_ < static_cast<int>(dlJobs_.size())) {
+        DownloadJob& j = dlJobs_[static_cast<std::size_t>(dlActiveJob_)];
+        j.files.clear();
+        j.listing = false;
+        j.listFailed = false;
+        j.filesDone = j.filesStopped = j.filesTotal = 0;
+        j.written.clear();
+        j.madeDirs.clear();
+    }
     if (isRemoteFsPath(uri)) {
         dlThread_ = std::thread([this, uri, destDir]() { downloadRemoteFolder(uri, destDir); });
         return;
@@ -2671,6 +2729,19 @@ void Browser::startDownloadFolder(const std::string& uri,
         long long count = 0;
         bool ok = true;
         SmbCredentialsManager& creds = SmbCredentialsManager::instance();
+        {
+            // The thread lists and stats over libsmbclient itself: initialise it here, not left to an
+            // earlier browse (a download can be the first SMB use in the process, and an
+            // uninitialised libsmbclient crashes inside smbc_opendir).
+            std::lock_guard<std::mutex> smb(smbGlobalLock());
+            if (!ensure_smb()) {
+                PIXELVR_LOG_WARN("Download folder: SMB unavailable");
+                dlOk_.store(false);
+                dlDone_.store(true);
+                dlActive_.store(false);
+                return;
+            }
+        }
         if (creds.loginBlocked(uri)) {  // stop before any login is sent (not saved, or refused before)
             PIXELVR_LOG_WARN("Download folder: the share needs a login");
             dlLoginFailed_.store(true);
@@ -2678,23 +2749,47 @@ void Browser::startDownloadFolder(const std::string& uri,
             dlActive_.store(false);
             return;
         }
-        // Pre-walk the tree to total the size, so % progress and ETA can be shown. Each file's size
-        // is kept: a copy only counts when it is that long.
+        // Helpers over the shared file list (the frame thread reads its own copy in poll()).
+        auto setFileState = [&](int idx, int state, bool existed = false) {
+            std::lock_guard<std::mutex> lk(dlFilesMutex_);
+            if (idx < 0 || idx >= static_cast<int>(dlFiles_.size())) return;
+            DownloadFile& f = dlFiles_[static_cast<std::size_t>(idx)];
+            f.state = state;
+            if (existed) f.existed = true;
+            dlFilesSerial_.fetch_add(1);
+        };
+        auto fileState = [&](int idx) {
+            std::lock_guard<std::mutex> lk(dlFilesMutex_);
+            return (idx >= 0 && idx < static_cast<int>(dlFiles_.size())) ? dlFiles_[static_cast<std::size_t>(idx)].state : -1;
+        };
+        // Pre-walk the tree to total the size, so % progress and ETA can be shown, and to record the
+        // file list the Downloads rows show (path inside the folder, size, mtime for a safe resume).
+        // Each file's size is kept: a copy only counts when it is that long.
         long long total = 0;
         std::unordered_map<std::string, long long> sizes;
+        std::vector<std::string> walkDirs;  // every folder the walk saw (empty ones come too)
         int rootErr = 0;  // errno when the folder itself could not be listed (0 = it could)
-        std::function<void(const std::string&)> sumSizes =
-            [&](const std::string& src) {
+        bool walkOk = true;  // false when any folder could not be listed: copy as before, without rows
+        {
+            std::lock_guard<std::mutex> lk(dlFilesMutex_);
+            dlListing_ = true;
+            dlFilesSerial_.fetch_add(1);
+        }
+        std::function<void(const std::string&, const std::string&)> walk =
+            [&](const std::string& src, const std::string& rel) {
                 if (dlAbort_.load()) return;  // stopped (or the player quits) meanwhile
                 int d = -1;
                 {
                     std::lock_guard<std::mutex> smb(smbGlobalLock());
                     errno = 0;
                     d = smbc_opendir(smbUrl(src).c_str());
-                    if (d < 0 && src == uri) rootErr = errno ? errno : EIO;
+                    if (d < 0 && rel.empty()) rootErr = errno ? errno : EIO;
                 }
-                if (d < 0) return;
-                if (src == uri) creds.noteLoginWorked(uri);
+                if (d < 0) {
+                    walkOk = false;
+                    return;
+                }
+                if (rel.empty()) creds.noteLoginWorked(uri);
                 for (;;) {
                     if (dlAbort_.load()) break;  // stopped / quitting: no more stats (closedir still runs)
                     std::string nm;
@@ -2710,8 +2805,10 @@ void Browser::startDownloadFolder(const std::string& uri,
                     std::string s = src;
                     if (!s.empty() && s.back() != '/') s += '/';
                     s += nm;
+                    const std::string r = rel.empty() ? nm : rel + "/" + nm;
                     if (typ == SMBC_DIR) {
-                        sumSizes(s);
+                        walkDirs.push_back(r);
+                        walk(s, r);
                     } else {
                         struct stat st{};
                         bool known = false;
@@ -2721,6 +2818,15 @@ void Browser::startDownloadFolder(const std::string& uri,
                         }
                         total += static_cast<long long>(st.st_size);
                         if (known) sizes[s] = static_cast<long long>(st.st_size);
+                        std::lock_guard<std::mutex> lk(dlFilesMutex_);
+                        DownloadFile f;
+                        f.rel = r;
+                        const std::size_t slash = r.find_last_of('/');
+                        f.name = slash == std::string::npos ? r : r.substr(slash + 1);
+                        f.size = known ? static_cast<long long>(st.st_size) : 0;
+                        f.mtime = known ? static_cast<long long>(st.st_mtime) : 0;
+                        dlFiles_.push_back(std::move(f));
+                        dlFilesSerial_.fetch_add(1);
                     }
                 }
                 {
@@ -2728,7 +2834,13 @@ void Browser::startDownloadFolder(const std::string& uri,
                     smbc_closedir(d);
                 }
             };
-        sumSizes(uri);
+        walk(uri, "");
+        {
+            std::lock_guard<std::mutex> lk(dlFilesMutex_);
+            dlListing_ = false;
+            dlListFailed_ = !walkOk;
+            dlFilesSerial_.fetch_add(1);
+        }
         if (rootErr != 0 && SmbCredentialsManager::isLoginErrno(rootErr)) {
             // The folder refused access: no second try below. A refused login is remembered (and
             // shown as "needs a login"); else this login may not open the folder.
@@ -2741,145 +2853,485 @@ void Browser::startDownloadFolder(const std::string& uri,
             return;
         }
         dlTotal_.store(total);
-        // Depth-first copy of an SMB folder. Recomputes a running byte total so
-        // the overlay can show progress as files complete.
-        std::function<void(const std::string&, const std::string&)> copyDir;
-        auto copyFile = [&](const std::string& src, const std::string& dst) {
-            while (!dlAbort_.load() && dlPaused_.load()) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
-            }
-            if (dlAbort_.load()) {
-                ok = false;
-                return;
-            }
-            // Already there and whole (this folder was downloaded in part before): not fetched again.
-            const auto known = sizes.find(src);
-            std::error_code hec;
-            if (known != sizes.end() && std::filesystem::is_regular_file(dst, hec) &&
-                static_cast<long long>(std::filesystem::file_size(dst, hec)) == known->second && !hec) {
-                got += known->second;
-                dlSkippedBytes_.fetch_add(known->second);  // (before the total: not download speed)
-                dlBaseBytes_.store(got);
-                dlBytes_.store(got);
-                ++count;
-                return;
-            }
-            // Written as <name>.part and renamed once it is whole (its size is the server's).
-            const std::string part = dst + ".part";
-            {
-                std::lock_guard<std::mutex> lk(dlCurMutex_);
-                dlCurFile_ = part;  // for live progress in poll()
-            }
-            // Each file is copied by its own smbclient child (own SMB connection).
-            std::filesystem::remove(part, hec);  // (an old partial one: smbclient starts from the beginning anyway)
-            const int pid = spawnCurl(src, part, dlPrivate(uri));
-            if (pid <= 0) {
-                if (pid == -2) dlBadName_.store(true);
-                ok = false;
-                return;
-            }
-            dlPid_.store(pid);
-            if (dlAbort_.load()) kill(pid, SIGKILL);  // a stop that saw no pid yet
-            const int status = filecopy::waitForWriter(pid, part, [this] { return dlPaused_.load(); });
-            dlPid_.store(-1);
-            {
-                std::lock_guard<std::mutex> lk(dlCurMutex_);
-                dlCurFile_.clear();
-            }
-            const bool exited = WIFEXITED(status) && WEXITSTATUS(status) == 0;
-            std::error_code pec;
-            const auto partSize = std::filesystem::file_size(part, pec);
-            const long long have = pec ? -1 : static_cast<long long>(partSize);
-            const auto want = sizes.find(src);
-            // (A name with ';' goes to smbclient on stdin, where a failed transfer still exits 0: its size
-            // must be known and match.)
-            const bool strict = src.find(';') != std::string::npos || part.find(';') != std::string::npos;
-            bool whole = have >= 0 && (want == sizes.end() ? !strict : want->second == have);
-            if (exited && !whole && have >= 0) {  // asked again once: the file may have grown since the walk
-                struct stat again{};
-                std::lock_guard<std::mutex> smb(smbGlobalLock());
-                whole = smbc_stat(smbUrl(src).c_str(), &again) == 0 && static_cast<long long>(again.st_size) == have;
-            }
-            if (!exited || !whole || dlAbort_.load()) {
-                if (exited && !whole) PIXELVR_LOG_WARN("Download folder: a file came out incomplete (%lld bytes)", have);
-                // Report partial bytes too, so progress is not lost on failure.
-                if (have > 0) got += have;
-                dlBaseBytes_.store(got);
+        const bool listed = walkOk && !dlAbort_.load();
+        // What a stop does with what this run wrote (stopDownload's mode; the shutdown keeps the
+        // finished files through dlKeepFinished_ as before).
+        auto removeUnfinishedParts = [&]() {
+            // The half-loaded files always go: every .part this run wrote, whatever its row's state
+            // says now (a resumed file waits with its part still on disk). A part an earlier run left
+            // is not this download's to remove.
+            std::lock_guard<std::mutex> lk(dlFilesMutex_);
+            for (const DownloadFile& f : dlFiles_) {
+                if (!f.wrotePart) continue;
                 std::error_code rec;
-                std::filesystem::remove(part, rec);  // no partial file left behind
-                ok = false;
-                return;
+                std::filesystem::remove(destDir + "/" + f.rel + ".part", rec);
             }
-            filecopy::syncFile(part);
-            std::error_code mec;
-            std::filesystem::rename(part, dst, mec);
-            if (mec) {
-                std::error_code rec;
-                std::filesystem::remove(part, rec);
-                ok = false;
-                return;
-            }
-            filecopy::syncDir(std::filesystem::path(dst).parent_path().string());
-            got += have;
-            dlBaseBytes_.store(got);
-            dlBytes_.store(got);
-            dlFilesDone_.fetch_add(1);
-            ++count;
         };
-        copyDir = [&](const std::string& src, const std::string& dst) {
-            std::filesystem::create_directories(dst, ec);
-            int d = -1;
-            int openErr = 0;
-            {
-                std::lock_guard<std::mutex> smb(smbGlobalLock());
-                errno = 0;
-                d = smbc_opendir(smbUrl(src).c_str());
-                openErr = d < 0 ? errno : 0;
+        auto removeEmptyMadeDirs = [&]() {
+            // Deepest first; remove() refuses while something is still in it.
+            std::vector<std::string> dirs = dlMadeDirs_;
+            std::sort(dirs.begin(), dirs.end(),
+                      [](const std::string& a, const std::string& b) { return a.size() > b.size(); });
+            for (const std::string& d : dirs) {
+                std::error_code rec;
+                std::filesystem::remove(d, rec);
             }
-            if (d < 0) {
-                // (A subfolder the login may not open is a plain failure: the login listed the
-                // folder above, so noteLoginRefused records nothing then.)
-                if (SmbCredentialsManager::isLoginErrno(openErr) && creds.noteLoginRefused(src)) {
-                    dlLoginFailed_.store(true);
-                }
-                ok = false;
-                return;
-            }
-            for (;;) {
-                std::string nm;
-                int typ = 0;
-                {
-                    std::lock_guard<std::mutex> smb(smbGlobalLock());
-                    struct smbc_dirent* de = smbc_readdir(d);
-                    if (de == nullptr) break;
-                    nm = de->name;
-                    typ = de->smbc_type;
-                }
-                if (nm.empty() || nm == "." || nm == "..") continue;
-                std::string s = src;
-                if (!s.empty() && s.back() != '/') s += '/';
-                s += nm;
-                const std::string t = dst + "/" + nm;
-                if (typ == SMBC_DIR) {
-                    copyDir(s, t);
+        };
+        auto finishAborted = [&]() {
+            const int mode = dlStopMode_.load();
+            const bool keep = dlKeepFinished_.load() || mode == 1;
+            if (!dlCardGone_.load()) {
+                if (mode == 2) {
+                    // Delete Files: exactly what this run wrote (never a file that was there before),
+                    // its half-loaded parts, and the empty folders it made.
+                    for (const std::string& p : dlWritten_) {
+                        std::error_code rec;
+                        std::filesystem::remove(p, rec);
+                    }
+                    removeUnfinishedParts();
+                    removeEmptyMadeDirs();
                 } else {
-                    copyFile(s, t);
+                    removeUnfinishedParts();  // the half-loaded files always go
+                    if (!dlDestExisted_.load()) {
+                        dropPartialFolder(destDir, keep);  // a new folder: all of it is this run's
+                    } else if (keep) {
+                        removeEmptyMadeDirs();
+                    }
+                    // (mode 0 into a folder that was there: the finished files stay, as before)
                 }
-                if (!ok) break;
+                // Into the vault: whatever whole files remain go into it encrypted (the background
+                // pass), never left as plain copies in its download folder.
+                if (dlIntoVault_.load()) {
+                    std::error_code vec;
+                    if (std::filesystem::exists(destDir, vec)) {
+                        VaultManager::instance().settleDownload(destDir);
+                        dlVaultSettled_.store(true);  // (poll() marks the job: its files went in)
+                    }
+                }
             }
-            {
-                std::lock_guard<std::mutex> smb(smbGlobalLock());
-                smbc_closedir(d);
-            }
-        };
-        copyDir(uri, destDir);
-        if (dlAbort_.load()) {
-            if (!dlDestExisted_.load() && !dlCardGone_.load()) dropPartialFolder(destDir, dlKeepFinished_.load());
             dlStopped_.store(true);
             dlOk_.store(false);
             dlDone_.store(true);
             dlActive_.store(false);
             PIXELVR_LOG_INFO("Download folder stopped: %s", log::shown(dlPrivate(uri) ? "(private)" : destDir).c_str());
+        };
+
+        if (listed) {
+            // Copy from the recorded list, file by file: each file can be paused, resumed and stopped
+            // on its own from its row. A resume continues where the .part ends when the source is
+            // unchanged (same size and mtime as the listing), else from the start.
+            std::vector<std::string> madeDirs;
+            auto ensureDir = [&](const std::string& dir) {
+                std::error_code xec;
+                if (std::filesystem::exists(dir, xec)) return;
+                // Every level create_directories makes is recorded, not just the deepest one (a
+                // Delete removes the empty folders this run made, all of them).
+                std::vector<std::string> missing;
+                for (std::filesystem::path p(dir); !p.empty(); p = p.parent_path()) {
+                    std::error_code e2;
+                    const bool ex = std::filesystem::exists(p, e2);
+                    if (e2 || ex) break;
+                    missing.push_back(p.string());
+                }
+                std::filesystem::create_directories(dir, xec);
+                if (!xec) madeDirs.insert(madeDirs.end(), missing.begin(), missing.end());
+            };
+            ensureDir(destDir);
+            for (const std::string& d : walkDirs) {
+                ensureDir(destDir + "/" + d);  // a folder on the server comes too, even an empty one
+            }
+            int n = 0;
+            {
+                std::lock_guard<std::mutex> lk(dlFilesMutex_);
+                n = static_cast<int>(dlFiles_.size());
+            }
+            bool aborted = false;
+            for (;;) {
+                for (int i = 0; i < n && !aborted && ok; ++i) {
+                    if (dlAbort_.load()) {
+                        aborted = true;
+                        break;
+                    }
+                    if (fileState(i) != kFileWaiting) continue;  // done, failed, paused or stopped: passed over
+                    while (!dlAbort_.load() && dlPaused_.load()) {  // the whole folder paused, as before
+                        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                    }
+                    if (dlAbort_.load()) {
+                        aborted = true;
+                        break;
+                    }
+                    DownloadFile f;
+                    {
+                        std::lock_guard<std::mutex> lk(dlFilesMutex_);
+                        f = dlFiles_[static_cast<std::size_t>(i)];
+                        if (f.state != kFileWaiting) continue;  // paused / stopped meanwhile
+                        dlFiles_[static_cast<std::size_t>(i)].state = kFileActive;  // (the rows see it)
+                        f.state = kFileActive;
+                        dlCurIndex_.store(i);
+                        dlCurCmd_.store(0);
+                        dlCurCmdFile_.store(-1);
+                        dlFilesSerial_.fetch_add(1);
+                    }
+                    std::string src = uri;
+                    if (!src.empty() && src.back() != '/') src += '/';
+                    src += f.rel;
+                    const std::string dst = destDir + "/" + f.rel;
+                    ensureDir(std::filesystem::path(dst).parent_path().string());
+                    // Already there and whole (this folder was downloaded in part before): not fetched again.
+                    const auto known = sizes.find(src);
+                    std::error_code hec;
+                    if (known != sizes.end() && std::filesystem::is_regular_file(dst, hec) &&
+                        static_cast<long long>(std::filesystem::file_size(dst, hec)) == known->second && !hec) {
+                        setFileState(i, kFileDone, true);
+                        got += known->second;
+                        dlSkippedBytes_.fetch_add(known->second);  // (before the total: not download speed)
+                        dlBaseBytes_.store(got);
+                        dlBytes_.store(got);
+                        dlFilesDone_.fetch_add(1);
+                        dlRunFilesDone_.fetch_add(1);
+                        ++count;
+                        dlCurIndex_.store(-1);
+                        continue;
+                    }
+                    // Written as <name>.part and renamed once it is whole (its size is the server's).
+                    const std::string part = dst + ".part";
+                    long long partSize = 0;
+                    {
+                        std::error_code pec;
+                        const auto psz = std::filesystem::file_size(part, pec);
+                        if (!pec) partSize = static_cast<long long>(psz);
+                    }
+                    // A resume continues where the .part ends only when THIS run wrote that part (a
+                    // part an earlier run left may hold another file's bytes) and the source has not
+                    // changed since the listing.
+                    bool resume = false;
+                    if (f.wrotePart && partSize > 0 && known != sizes.end() && partSize < known->second && f.mtime != 0) {
+                        struct stat st2 {};
+                        std::lock_guard<std::mutex> smb(smbGlobalLock());
+                        resume = smbc_stat(smbUrl(src).c_str(), &st2) == 0 &&
+                                 static_cast<long long>(st2.st_size) == known->second &&
+                                 static_cast<long long>(st2.st_mtime) == f.mtime;
+                    }
+                    if (!resume) {
+                        std::error_code rec;
+                        std::filesystem::remove(part, rec);  // (an old partial one: from the beginning)
+                    }
+                    const bool existedBefore = std::filesystem::exists(dst, hec);
+                    {
+                        std::lock_guard<std::mutex> lk(dlCurMutex_);
+                        dlCurFile_ = part;  // for live progress in poll()
+                    }
+                    // Each file is copied by its own smbclient child (own SMB connection).
+                    const int pid = spawnCurl(src, part, dlPrivate(uri), resume);
+                    if (pid <= 0) {
+                        if (pid == -2) dlBadName_.store(true);
+                        setFileState(i, kFileFailed);
+                        ok = false;
+                        break;
+                    }
+                    {
+                        // From here on the .part is this run's: a resume may continue it, a stop removes it.
+                        std::lock_guard<std::mutex> lk(dlFilesMutex_);
+                        dlFiles_[static_cast<std::size_t>(i)].wrotePart = true;
+                    }
+                    dlPid_.store(pid);
+                    if (dlAbort_.load()) kill(pid, SIGKILL);  // a stop that saw no pid yet
+                    const int status = filecopy::waitForWriter(pid, part, [this] { return dlPaused_.load(); },
+                                                               [this, i] {
+                                                                   return dlCurCmd_.load() != 0 && dlCurCmdFile_.load() == i;
+                                                               });
+                    dlPid_.store(-1);
+                    {
+                        std::lock_guard<std::mutex> lk(dlCurMutex_);
+                        dlCurFile_.clear();
+                    }
+                    const int cmd = dlCurCmd_.exchange(0);
+                    dlCurCmdFile_.store(-1);
+                    dlCurIndex_.store(-1);
+                    const bool exited = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+                    std::error_code pec;
+                    const auto partSz = std::filesystem::file_size(part, pec);
+                    const long long have = pec ? -1 : static_cast<long long>(partSz);
+                    const auto want = sizes.find(src);
+                    // (A name with ';' goes to smbclient on stdin, where a failed transfer still exits 0: its size
+                    // must be known and match.)
+                    const bool strict = src.find(';') != std::string::npos || part.find(';') != std::string::npos;
+                    bool whole = have >= 0 && (want == sizes.end() ? !strict : want->second == have);
+                    if (exited && !whole && have >= 0) {  // asked again once: the file may have grown since the walk
+                        struct stat again {};
+                        std::lock_guard<std::mutex> smb(smbGlobalLock());
+                        whole = smbc_stat(smbUrl(src).c_str(), &again) == 0 && static_cast<long long>(again.st_size) == have;
+                    }
+                    if (dlAbort_.load()) {
+                        aborted = true;
+                        break;  // (its part goes in the unwind)
+                    }
+                    // smbclient's reget can exit with an error closing the remote file although the
+                    // resumed transfer is complete (seen with Samba 4.23, the data verified whole):
+                    // a resume counts when the part reached the listed size, whatever the exit status.
+                    if (whole && (exited || resume)) {
+                        filecopy::syncFile(part);
+                        std::error_code mec;
+                        std::filesystem::rename(part, dst, mec);
+                        if (mec) {
+                            std::error_code rec;
+                            std::filesystem::remove(part, rec);
+                            setFileState(i, kFileFailed);
+                            ok = false;
+                            break;
+                        }
+                        filecopy::syncDir(std::filesystem::path(dst).parent_path().string());
+                        if (!existedBefore) dlWritten_.push_back(dst);  // (Delete Files removes only these)
+                        setFileState(i, kFileDone);
+                        got += have;
+                        dlBaseBytes_.store(got);
+                        dlBytes_.store(got);
+                        dlFilesDone_.fetch_add(1);
+                        dlRunFilesDone_.fetch_add(1);
+                        ++count;
+                        continue;
+                    }
+                    if (cmd == 1) {  // paused on its own row: the .part stays, the next file starts
+                        setFileState(i, kFilePaused);
+                        continue;
+                    }
+                    if (cmd == 3) {  // stopped on its own row: only its unfinished part goes
+                        std::error_code rec;
+                        std::filesystem::remove(part, rec);
+                        setFileState(i, kFileStopped);
+                        continue;
+                    }
+                    // A plain failure, as before: the folder fails.
+                    if (exited && !whole) PIXELVR_LOG_WARN("Download folder: a file came out incomplete (%lld bytes)", have);
+                    // Report partial bytes too, so progress is not lost on failure.
+                    if (have > 0) got += have;
+                    dlBaseBytes_.store(got);
+                    std::error_code rec;
+                    std::filesystem::remove(part, rec);  // no partial file left behind
+                    setFileState(i, kFileFailed);
+                    ok = false;
+                    break;
+                }
+                if (aborted || !ok) break;
+                // Another pass only when a file waits (a resumed one). When only paused files are left
+                // the folder is paused, not done: the thread waits for a resume (or a stop).
+                bool waiting = false, paused = false;
+                {
+                    std::lock_guard<std::mutex> lk(dlFilesMutex_);
+                    for (const DownloadFile& f : dlFiles_) {
+                        waiting = waiting || f.state == kFileWaiting;
+                        paused = paused || f.state == kFilePaused;
+                    }
+                }
+                if (waiting) continue;
+                if (!paused) break;
+                for (;;) {
+                    if (dlAbort_.load()) {
+                        aborted = true;
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                    waiting = false;
+                    paused = false;
+                    {
+                        std::lock_guard<std::mutex> lk(dlFilesMutex_);
+                        for (const DownloadFile& f : dlFiles_) {
+                            waiting = waiting || f.state == kFileWaiting;
+                            paused = paused || f.state == kFilePaused;
+                        }
+                    }
+                    if (waiting || !paused) break;
+                }
+                if (aborted) break;
+                bool again = false;
+                {
+                    std::lock_guard<std::mutex> lk(dlFilesMutex_);
+                    for (const DownloadFile& f : dlFiles_) again = again || f.state == kFileWaiting;
+                }
+                if (!again) break;
+            }
+            dlMadeDirs_ = std::move(madeDirs);
+        } else {
+            // The listing failed: download as before (a depth-first walk), marking the rows that are
+            // known as the walk passes them. No per-file controls in this mode.
+            std::unordered_map<std::string, int> rowOf;
+            {
+                std::lock_guard<std::mutex> lk(dlFilesMutex_);
+                for (int i = 0; i < static_cast<int>(dlFiles_.size()); ++i) rowOf[dlFiles_[static_cast<std::size_t>(i)].rel] = i;
+            }
+            auto relOf = [&](const std::string& src) {
+                std::string r = src;
+                if (r.compare(0, uri.size(), uri) == 0) r = r.substr(uri.size());
+                while (!r.empty() && r.front() == '/') r.erase(r.begin());
+                return r;
+            };
+            auto markRow = [&](const std::string& src, int state, bool existed = false) {
+                const auto it = rowOf.find(relOf(src));
+                if (it != rowOf.end()) setFileState(it->second, state, existed);
+            };
+            // Depth-first copy of an SMB folder. Recomputes a running byte total so
+            // the overlay can show progress as files complete.
+            std::function<void(const std::string&, const std::string&)> copyDir;
+            auto copyFile = [&](const std::string& src, const std::string& dst) {
+                while (!dlAbort_.load() && dlPaused_.load()) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                if (dlAbort_.load()) {
+                    ok = false;
+                    return;
+                }
+                {
+                    const auto it = rowOf.find(relOf(src));
+                    if (it != rowOf.end()) {
+                        const int st = fileState(it->second);
+                        if (st == kFilePaused || st == kFileStopped) return;  // passed over
+                        dlCurIndex_.store(it->second);
+                        setFileState(it->second, kFileActive);
+                    }
+                }
+                // Already there and whole (this folder was downloaded in part before): not fetched again.
+                const auto known = sizes.find(src);
+                std::error_code hec;
+                if (known != sizes.end() && std::filesystem::is_regular_file(dst, hec) &&
+                    static_cast<long long>(std::filesystem::file_size(dst, hec)) == known->second && !hec) {
+                    got += known->second;
+                    dlSkippedBytes_.fetch_add(known->second);  // (before the total: not download speed)
+                    dlBaseBytes_.store(got);
+                    dlBytes_.store(got);
+                    dlFilesDone_.fetch_add(1);
+                    dlRunFilesDone_.fetch_add(1);
+                    ++count;
+                    markRow(src, kFileDone, true);
+                    dlCurIndex_.store(-1);
+                    return;
+                }
+                // Written as <name>.part and renamed once it is whole (its size is the server's).
+                const std::string part = dst + ".part";
+                const bool existedBefore = std::filesystem::exists(dst, hec);
+                {
+                    std::lock_guard<std::mutex> lk(dlCurMutex_);
+                    dlCurFile_ = part;  // for live progress in poll()
+                }
+                // Each file is copied by its own smbclient child (own SMB connection).
+                std::filesystem::remove(part, hec);  // (an old partial one: smbclient starts from the beginning anyway)
+                const int pid = spawnCurl(src, part, dlPrivate(uri));
+                if (pid <= 0) {
+                    if (pid == -2) dlBadName_.store(true);
+                    markRow(src, kFileFailed);
+                    ok = false;
+                    dlCurIndex_.store(-1);
+                    return;
+                }
+                dlPid_.store(pid);
+                if (dlAbort_.load()) kill(pid, SIGKILL);  // a stop that saw no pid yet
+                const int status = filecopy::waitForWriter(pid, part, [this] { return dlPaused_.load(); });
+                dlPid_.store(-1);
+                {
+                    std::lock_guard<std::mutex> lk(dlCurMutex_);
+                    dlCurFile_.clear();
+                }
+                dlCurIndex_.store(-1);
+                const bool exited = WIFEXITED(status) && WEXITSTATUS(status) == 0;
+                std::error_code pec;
+                const auto partSize = std::filesystem::file_size(part, pec);
+                const long long have = pec ? -1 : static_cast<long long>(partSize);
+                const auto want = sizes.find(src);
+                // (A name with ';' goes to smbclient on stdin, where a failed transfer still exits 0: its size
+                // must be known and match.)
+                const bool strict = src.find(';') != std::string::npos || part.find(';') != std::string::npos;
+                bool whole = have >= 0 && (want == sizes.end() ? !strict : want->second == have);
+                if (exited && !whole && have >= 0) {  // asked again once: the file may have grown since the walk
+                    struct stat again {};
+                    std::lock_guard<std::mutex> smb(smbGlobalLock());
+                    whole = smbc_stat(smbUrl(src).c_str(), &again) == 0 && static_cast<long long>(again.st_size) == have;
+                }
+                if (!exited || !whole || dlAbort_.load()) {
+                    if (exited && !whole) PIXELVR_LOG_WARN("Download folder: a file came out incomplete (%lld bytes)", have);
+                    // Report partial bytes too, so progress is not lost on failure.
+                    if (have > 0) got += have;
+                    dlBaseBytes_.store(got);
+                    std::error_code rec;
+                    std::filesystem::remove(part, rec);  // no partial file left behind
+                    markRow(src, kFileFailed);
+                    ok = false;
+                    return;
+                }
+                filecopy::syncFile(part);
+                std::error_code mec;
+                std::filesystem::rename(part, dst, mec);
+                if (mec) {
+                    std::error_code rec;
+                    std::filesystem::remove(part, rec);
+                    markRow(src, kFileFailed);
+                    ok = false;
+                    return;
+                }
+                filecopy::syncDir(std::filesystem::path(dst).parent_path().string());
+                if (!existedBefore) dlWritten_.push_back(dst);  // (Delete Files removes only these)
+                got += have;
+                dlBaseBytes_.store(got);
+                dlBytes_.store(got);
+                dlFilesDone_.fetch_add(1);
+                dlRunFilesDone_.fetch_add(1);
+                ++count;
+                markRow(src, kFileDone);
+            };
+            copyDir = [&](const std::string& src, const std::string& dst) {
+                {
+                    std::error_code xec;
+                    if (!std::filesystem::exists(dst, xec)) {
+                        std::filesystem::create_directories(dst, ec);
+                        if (!ec) dlMadeDirs_.push_back(dst);
+                    }
+                }
+                int d = -1;
+                int openErr = 0;
+                {
+                    std::lock_guard<std::mutex> smb(smbGlobalLock());
+                    errno = 0;
+                    d = smbc_opendir(smbUrl(src).c_str());
+                    openErr = d < 0 ? errno : 0;
+                }
+                if (d < 0) {
+                    // (A subfolder the login may not open is a plain failure: the login listed the
+                    // folder above, so noteLoginRefused records nothing then.)
+                    if (SmbCredentialsManager::isLoginErrno(openErr) && creds.noteLoginRefused(src)) {
+                        dlLoginFailed_.store(true);
+                    }
+                    ok = false;
+                    return;
+                }
+                for (;;) {
+                    std::string nm;
+                    int typ = 0;
+                    {
+                        std::lock_guard<std::mutex> smb(smbGlobalLock());
+                        struct smbc_dirent* de = smbc_readdir(d);
+                        if (de == nullptr) break;
+                        nm = de->name;
+                        typ = de->smbc_type;
+                    }
+                    if (nm.empty() || nm == "." || nm == "..") continue;
+                    std::string s = src;
+                    if (!s.empty() && s.back() != '/') s += '/';
+                    s += nm;
+                    const std::string t = dst + "/" + nm;
+                    if (typ == SMBC_DIR) {
+                        copyDir(s, t);
+                    } else {
+                        copyFile(s, t);
+                    }
+                    if (!ok) break;
+                }
+                {
+                    std::lock_guard<std::mutex> smb(smbGlobalLock());
+                    smbc_closedir(d);
+                }
+            };
+            copyDir(uri, destDir);
+        }
+        if (dlAbort_.load()) {
+            finishAborted();
             return;
         }
         dlOk_.store(ok);
@@ -2898,7 +3350,11 @@ void Browser::startDownloadFolder(const std::string& uri,
 
 // Copies `uri` to `local` (via local.part, renamed when complete). With
 // `setTotal` the file's size becomes the download's total (single files).
-bool Browser::copyRemoteFile(const std::string& uri, const std::string& localIn, bool setTotal, std::string* usedLocal) {
+// `interrupt` (folder downloads): asked between chunks; when it fires the copy stops and the .part
+// STAYS (the caller removes it for a stop, keeps it for a pause). `resumeFrom` > 0: the source is
+// seeked there and the .part appended to (the caller checked the source has not changed).
+bool Browser::copyRemoteFile(const std::string& uri, const std::string& localIn, bool setTotal, std::string* usedLocal,
+                             const std::function<bool()>& interrupt, long long resumeFrom) {
     std::string err;
     auto src = remoteOpen(uri, err);
     if (!src) {
@@ -2933,19 +3389,49 @@ bool Browser::copyRemoteFile(const std::string& uri, const std::string& localIn,
         return true;  // a previous complete download
     }
     const std::string part = local + ".part";
-    FILE* out = std::fopen(part.c_str(), "wbe");
+    long long already = 0;
+    if (resumeFrom > 0) {
+        std::error_code pec;
+        const auto have = fs::file_size(part, pec);
+        if (!pec && static_cast<long long>(have) == resumeFrom && (size < 0 || resumeFrom < size)) {
+            already = resumeFrom;
+        } else {
+            resumeFrom = 0;  // (the .part is not what the caller expected: from the start)
+        }
+    }
+    if (already > 0 && !src->seek(already)) already = 0;  // (a source that cannot seek: from the start)
+    FILE* out = std::fopen(part.c_str(), already > 0 ? "r+be" : "wbe");
     if (out == nullptr) {
         PIXELVR_LOG_WARN("Download: cannot write %s", log::shown(dlPrivate(uri) ? "(private)" : VaultManager::forLog(part)).c_str());
         return false;
     }
+    if (already > 0 && std::fseek(out, 0, SEEK_END) != 0) {
+        std::fclose(out);
+        return false;
+    }
     std::vector<uint8_t> buf(1u << 20);
-    int64_t got = 0;
+    int64_t got = already;
     filecopy::PageTrim trim;
     bool ok = true;
+    bool interrupted = false;
     for (;;) {
-        while (!dlAbort_.load() && dlPaused_.load()) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        // The whole folder paused: wait — but a command for this file (Pause / Stop on its row)
+        // still lands; it must not wait for the folder to be resumed.
+        bool cmd = false;
+        while (!dlAbort_.load() && dlPaused_.load()) {
+            if (interrupt && interrupt()) {
+                cmd = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
         if (dlAbort_.load()) {
             ok = false;
+            break;
+        }
+        if (cmd || (interrupt && interrupt())) {
+            ok = false;
+            interrupted = true;  // (the .part stays: the caller decides what happens to it)
             break;
         }
         const int n = src->read(buf.data(), static_cast<int>(buf.size()));
@@ -2972,7 +3458,7 @@ bool Browser::copyRemoteFile(const std::string& uri, const std::string& localIn,
         ok = !ec;
         if (ok) filecopy::syncDir(fs::path(local).parent_path().string());
     }
-    if (!ok) fs::remove(part, ec);
+    if (!ok && !interrupted) fs::remove(part, ec);
     return ok;
 }
 
@@ -2992,70 +3478,399 @@ void Browser::downloadRemoteFile(const std::string& uri, const std::string& loca
 void Browser::downloadRemoteFolder(const std::string& uri, const std::string& destDir) {
     long long got = 0;
     bool ok = true;
-    std::function<long long(const std::string&)> sumSizes = [&](const std::string& src) -> long long {
-        std::vector<RemoteEntry> list;
-        std::string err;
-        if (!remoteList(src, list, err)) return 0;
-        long long total = 0;
-        for (const RemoteEntry& e : list) {
-            if (e.name.empty() || dlAbort_.load()) continue;
-            total += e.dir ? sumSizes(src + (src.back() == '/' ? "" : "/") + e.name) : static_cast<long long>(e.size);
-        }
-        return total;
+    // Helpers over the shared file list (as in the SMB folder download).
+    auto setFileState = [&](int idx, int state, bool existed = false) {
+        std::lock_guard<std::mutex> lk(dlFilesMutex_);
+        if (idx < 0 || idx >= static_cast<int>(dlFiles_.size())) return;
+        DownloadFile& f = dlFiles_[static_cast<std::size_t>(idx)];
+        f.state = state;
+        if (existed) f.existed = true;
+        dlFilesSerial_.fetch_add(1);
     };
-    dlTotal_.store(sumSizes(uri));
-    std::function<void(const std::string&, const std::string&)> copyDir = [&](const std::string& src, const std::string& dst) {
-        std::error_code ec;
-        fs::create_directories(dst, ec);
+    auto fileState = [&](int idx) {
+        std::lock_guard<std::mutex> lk(dlFilesMutex_);
+        return (idx >= 0 && idx < static_cast<int>(dlFiles_.size())) ? dlFiles_[static_cast<std::size_t>(idx)].state : -1;
+    };
+    auto removeUnfinishedParts = [&]() {
+        // The half-loaded files always go: every .part this run wrote, whatever its row's state says
+        // now (a resumed file waits with its part still on disk). A part an earlier run left is not
+        // this download's to remove.
+        std::lock_guard<std::mutex> lk(dlFilesMutex_);
+        for (const DownloadFile& f : dlFiles_) {
+            if (!f.wrotePart) continue;
+            std::error_code rec;
+            fs::remove(destDir + "/" + f.rel + ".part", rec);
+        }
+    };
+    auto removeEmptyMadeDirs = [&]() {
+        std::vector<std::string> dirs = dlMadeDirs_;
+        std::sort(dirs.begin(), dirs.end(),
+                  [](const std::string& a, const std::string& b) { return a.size() > b.size(); });
+        for (const std::string& d : dirs) {
+            std::error_code rec;
+            fs::remove(d, rec);
+        }
+    };
+    auto finishAborted = [&]() {
+        const int mode = dlStopMode_.load();
+        const bool keep = dlKeepFinished_.load() || mode == 1;
+        if (!dlCardGone_.load()) {
+            if (mode == 2) {
+                for (const std::string& p : dlWritten_) {
+                    std::error_code rec;
+                    fs::remove(p, rec);
+                }
+                removeUnfinishedParts();
+                removeEmptyMadeDirs();
+            } else {
+                removeUnfinishedParts();
+                if (!dlDestExisted_.load()) {
+                    dropPartialFolder(destDir, keep);
+                } else if (keep) {
+                    removeEmptyMadeDirs();
+                }
+            }
+            // Into the vault: whatever whole files remain go into it encrypted (the background
+            // pass), never left as plain copies in its download folder.
+            if (dlIntoVault_.load()) {
+                std::error_code vec;
+                if (fs::exists(destDir, vec)) {
+                    VaultManager::instance().settleDownload(destDir);
+                    dlVaultSettled_.store(true);  // (poll() marks the job: its files went in)
+                }
+            }
+        }
+        dlStopped_.store(true);
+        dlOk_.store(false);
+    };
+    // The pre-walk totals the size and records the file list for the rows (path inside the folder,
+    // size, mtime for a safe resume). A folder that cannot be listed: copy as before, without rows.
+    bool walkOk = true;
+    std::vector<std::string> walkDirs;  // every folder the walk saw (empty ones come too)
+    {
+        std::lock_guard<std::mutex> lk(dlFilesMutex_);
+        dlListing_ = true;
+        dlFilesSerial_.fetch_add(1);
+    }
+    std::function<long long(const std::string&, const std::string&)> walk =
+        [&](const std::string& src, const std::string& rel) -> long long {
         std::vector<RemoteEntry> list;
         std::string err;
         if (!remoteList(src, list, err)) {
-            if (dlPrivate(uri)) {
-                PIXELVR_LOG_WARN("Download: cannot list (private)");
-            } else {
-                PIXELVR_LOG_WARN("Download: cannot list %s: %s", log::shown(src).c_str(), err.c_str());
-            }
+            walkOk = false;
             if (isRemoteLoginError(err)) dlLoginFailed_.store(true);
-            ok = false;
-            return;
+            return 0;
         }
+        long long total = 0;
         for (const RemoteEntry& e : list) {
-            if (e.name.empty() || e.name == "." || e.name == "..") continue;
+            if (e.name.empty() || e.name == "." || e.name == ".." || dlAbort_.load()) continue;
             const std::string s = src + (src.back() == '/' ? "" : "/") + e.name;
-            const std::string t = dst + "/" + e.name;
+            const std::string r = rel.empty() ? e.name : rel + "/" + e.name;
             if (e.dir) {
-                copyDir(s, t);
+                walkDirs.push_back(r);
+                total += walk(s, r);
             } else {
+                total += static_cast<long long>(e.size);
+                std::lock_guard<std::mutex> lk(dlFilesMutex_);
+                DownloadFile f;
+                f.rel = r;
+                const std::size_t slash = r.find_last_of('/');
+                f.name = slash == std::string::npos ? r : r.substr(slash + 1);
+                f.size = static_cast<long long>(e.size);
+                f.mtime = static_cast<long long>(e.mtime);
+                dlFiles_.push_back(std::move(f));
+                dlFilesSerial_.fetch_add(1);
+            }
+        }
+        return total;
+    };
+    dlTotal_.store(walk(uri, ""));
+    {
+        std::lock_guard<std::mutex> lk(dlFilesMutex_);
+        dlListing_ = false;
+        dlListFailed_ = !walkOk;
+        dlFilesSerial_.fetch_add(1);
+    }
+    const bool listed = walkOk && !dlAbort_.load();
+    if (listed) {
+        // Copy from the recorded list, file by file (per-file pause / resume / stop, as over SMB).
+        std::vector<std::string> madeDirs;
+        auto ensureDir = [&](const std::string& dir) {
+            std::error_code xec;
+            if (fs::exists(dir, xec)) return;
+            // Every level create_directories makes is recorded, not just the deepest one (a Delete
+            // removes the empty folders this run made, all of them).
+            std::vector<std::string> missing;
+            for (fs::path p(dir); !p.empty(); p = p.parent_path()) {
+                std::error_code e2;
+                const bool ex = fs::exists(p, e2);
+                if (e2 || ex) break;
+                missing.push_back(p.string());
+            }
+            fs::create_directories(dir, xec);
+            if (!xec) madeDirs.insert(madeDirs.end(), missing.begin(), missing.end());
+        };
+        ensureDir(destDir);
+        for (const std::string& d : walkDirs) {
+            ensureDir(destDir + "/" + d);  // a folder on the server comes too, even an empty one
+        }
+        int n = 0;
+        {
+            std::lock_guard<std::mutex> lk(dlFilesMutex_);
+            n = static_cast<int>(dlFiles_.size());
+        }
+        bool aborted = false;
+        for (;;) {
+            for (int i = 0; i < n && !aborted && ok; ++i) {
+                if (dlAbort_.load()) {
+                    aborted = true;
+                    break;
+                }
+                if (fileState(i) != kFileWaiting) continue;
+                while (!dlAbort_.load() && dlPaused_.load()) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                }
+                if (dlAbort_.load()) {
+                    aborted = true;
+                    break;
+                }
+                DownloadFile f;
+                {
+                    std::lock_guard<std::mutex> lk(dlFilesMutex_);
+                    f = dlFiles_[static_cast<std::size_t>(i)];
+                    if (f.state != kFileWaiting) continue;
+                    dlFiles_[static_cast<std::size_t>(i)].state = kFileActive;  // (the rows see it)
+                    f.state = kFileActive;
+                    dlCurIndex_.store(i);
+                    dlCurCmd_.store(0);
+                    dlCurCmdFile_.store(-1);
+                    dlFilesSerial_.fetch_add(1);
+                }
+                const std::string src = uri + (uri.back() == '/' ? "" : "/") + f.rel;
+                const std::string dst = destDir + "/" + f.rel;
+                ensureDir(fs::path(dst).parent_path().string());
+                std::error_code hec;
+                if (f.size > 0 && fs::is_regular_file(dst, hec) && fs::file_size(dst, hec) == static_cast<uintmax_t>(f.size) && !hec) {
+                    // Already there and whole: not fetched again.
+                    setFileState(i, kFileDone, true);
+                    got += f.size;
+                    dlSkippedBytes_.fetch_add(f.size);
+                    dlBaseBytes_.store(got);
+                    dlBytes_.store(got);
+                    dlFilesDone_.fetch_add(1);
+                    dlRunFilesDone_.fetch_add(1);
+                    dlCurIndex_.store(-1);
+                    continue;
+                }
+                const std::string part = dst + ".part";
+                long long partSize = 0;
+                {
+                    std::error_code pec;
+                    const auto psz = fs::file_size(part, pec);
+                    if (!pec) partSize = static_cast<long long>(psz);
+                }
+                // A resume continues where the .part ends only when this run wrote that part (a part
+                // an earlier run left may hold another file's bytes) and the source has not changed
+                // (size and mtime re-read from the server, as the listing recorded them).
+                long long resumeFrom = 0;
+                if (f.wrotePart && partSize > 0 && f.size > 0 && partSize < f.size && f.mtime != 0) {
+                    std::vector<RemoteEntry> parent;
+                    std::string err;
+                    const std::string dir = src.substr(0, src.find_last_of('/'));
+                    const std::string leaf = src.substr(src.find_last_of('/') + 1);
+                    if (remoteList(dir, parent, err)) {
+                        for (const RemoteEntry& e : parent) {
+                            if (e.name != leaf) continue;
+                            if (static_cast<long long>(e.size) == f.size && static_cast<long long>(e.mtime) == f.mtime) {
+                                resumeFrom = partSize;
+                            }
+                            break;
+                        }
+                    }
+                }
+                if (resumeFrom == 0) {
+                    std::error_code rec;
+                    fs::remove(part, rec);
+                }
+                const bool existedBefore = fs::exists(dst, hec);
                 {
                     std::lock_guard<std::mutex> lk(dlCurMutex_);
-                    dlCurFile_ = t + ".part";  // live progress in poll()
+                    dlCurFile_ = part;  // live progress in poll()
                 }
-                std::error_code hec;
-                if (e.size > 0 && fs::is_regular_file(t, hec) && fs::file_size(t, hec) == static_cast<uintmax_t>(e.size) && !hec) {
-                    dlSkippedBytes_.fetch_add(static_cast<long long>(e.size));  // (copyRemoteFile keeps it: not download speed)
+                {
+                    // From here on the .part is this run's: a resume may continue it, a stop removes it.
+                    std::lock_guard<std::mutex> lk(dlFilesMutex_);
+                    dlFiles_[static_cast<std::size_t>(i)].wrotePart = true;
                 }
-                const bool fileOk = copyRemoteFile(s, t, false);
+                const bool fileOk = copyRemoteFile(src, dst, false, nullptr,
+                                                   [this, i] { return dlCurCmd_.load() != 0 && dlCurCmdFile_.load() == i; },
+                                                   resumeFrom);
                 {
                     std::lock_guard<std::mutex> lk(dlCurMutex_);
                     dlCurFile_.clear();
                 }
-                if (!fileOk) {
-                    ok = false;
-                } else {
-                    got += static_cast<long long>(e.size);
+                const int cmd = dlCurCmd_.exchange(0);
+                dlCurCmdFile_.store(-1);
+                dlCurIndex_.store(-1);
+                if (fileOk) {
+                    // (Recorded before the stop check: the copy already renamed the file whole, so
+                    // a stop here must still know this run wrote it — Delete Files removes it.)
+                    if (!existedBefore) dlWritten_.push_back(dst);
+                    setFileState(i, kFileDone);
+                    got += f.size;
                     dlBaseBytes_.store(got);
                     dlBytes_.store(got);
                     dlFilesDone_.fetch_add(1);
+                    dlRunFilesDone_.fetch_add(1);
+                }
+                if (dlAbort_.load()) {
+                    aborted = true;
+                    break;
+                }
+                if (fileOk) continue;
+                if (cmd == 1) {  // paused on its own row: the .part stays, the next file starts
+                    setFileState(i, kFilePaused);
+                    continue;
+                }
+                if (cmd == 3) {  // stopped on its own row: only its unfinished part goes
+                    std::error_code rec;
+                    fs::remove(part, rec);
+                    setFileState(i, kFileStopped);
+                    continue;
+                }
+                setFileState(i, kFileFailed);
+                ok = false;
+                break;
+            }
+            if (aborted || !ok) break;
+            bool waiting = false, paused = false;
+            {
+                std::lock_guard<std::mutex> lk(dlFilesMutex_);
+                for (const DownloadFile& f : dlFiles_) {
+                    waiting = waiting || f.state == kFileWaiting;
+                    paused = paused || f.state == kFilePaused;
                 }
             }
-            if (!ok || dlAbort_.load()) return;
+            if (waiting) continue;
+            if (!paused) break;
+            for (;;) {
+                if (dlAbort_.load()) {
+                    aborted = true;
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                waiting = false;
+                paused = false;
+                {
+                    std::lock_guard<std::mutex> lk(dlFilesMutex_);
+                    for (const DownloadFile& f : dlFiles_) {
+                        waiting = waiting || f.state == kFileWaiting;
+                        paused = paused || f.state == kFilePaused;
+                    }
+                }
+                if (waiting || !paused) break;
+            }
+            if (aborted) break;
+            bool again = false;
+            {
+                std::lock_guard<std::mutex> lk(dlFilesMutex_);
+                for (const DownloadFile& f : dlFiles_) again = again || f.state == kFileWaiting;
+            }
+            if (!again) break;
         }
-    };
-    copyDir(uri, destDir);
+        dlMadeDirs_ = std::move(madeDirs);
+    } else {
+        // The listing failed: download as before (a depth-first walk), marking the known rows.
+        std::unordered_map<std::string, int> rowOf;
+        {
+            std::lock_guard<std::mutex> lk(dlFilesMutex_);
+            for (int i = 0; i < static_cast<int>(dlFiles_.size()); ++i) rowOf[dlFiles_[static_cast<std::size_t>(i)].rel] = i;
+        }
+        auto relOf = [&](const std::string& src) {
+            std::string r = src;
+            if (r.compare(0, uri.size(), uri) == 0) r = r.substr(uri.size());
+            while (!r.empty() && r.front() == '/') r.erase(r.begin());
+            return r;
+        };
+        auto markRow = [&](const std::string& src, int state, bool existed = false) {
+            const auto it = rowOf.find(relOf(src));
+            if (it != rowOf.end()) setFileState(it->second, state, existed);
+        };
+        std::function<void(const std::string&, const std::string&)> copyDir = [&](const std::string& src, const std::string& dst) {
+            {
+                std::error_code xec;
+                if (!fs::exists(dst, xec)) {
+                    std::error_code ec;
+                    fs::create_directories(dst, ec);
+                    if (!ec) dlMadeDirs_.push_back(dst);
+                }
+            }
+            std::vector<RemoteEntry> list;
+            std::string err;
+            if (!remoteList(src, list, err)) {
+                if (dlPrivate(uri)) {
+                    PIXELVR_LOG_WARN("Download: cannot list (private)");
+                } else {
+                    PIXELVR_LOG_WARN("Download: cannot list %s: %s", log::shown(src).c_str(), err.c_str());
+                }
+                if (isRemoteLoginError(err)) dlLoginFailed_.store(true);
+                ok = false;
+                return;
+            }
+            for (const RemoteEntry& e : list) {
+                if (e.name.empty() || e.name == "." || e.name == "..") continue;
+                const std::string s = src + (src.back() == '/' ? "" : "/") + e.name;
+                const std::string t = dst + "/" + e.name;
+                if (e.dir) {
+                    copyDir(s, t);
+                } else {
+                    {
+                        const auto it = rowOf.find(relOf(s));
+                        if (it != rowOf.end()) {
+                            const int st = fileState(it->second);
+                            if (st == kFilePaused || st == kFileStopped) {
+                                if (!ok || dlAbort_.load()) return;
+                                continue;
+                            }
+                            dlCurIndex_.store(it->second);
+                            setFileState(it->second, kFileActive);
+                        }
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(dlCurMutex_);
+                        dlCurFile_ = t + ".part";  // live progress in poll()
+                    }
+                    std::error_code hec;
+                    const bool existedBefore = fs::exists(t, hec);
+                    if (e.size > 0 && fs::is_regular_file(t, hec) && fs::file_size(t, hec) == static_cast<uintmax_t>(e.size) && !hec) {
+                        dlSkippedBytes_.fetch_add(static_cast<long long>(e.size));  // (copyRemoteFile keeps it: not download speed)
+                    }
+                    const bool fileOk = copyRemoteFile(s, t, false);
+                    {
+                        std::lock_guard<std::mutex> lk(dlCurMutex_);
+                        dlCurFile_.clear();
+                    }
+                    dlCurIndex_.store(-1);
+                    if (!fileOk) {
+                        markRow(s, kFileFailed);
+                        ok = false;
+                    } else {
+                        if (!existedBefore) dlWritten_.push_back(t);  // (Delete Files removes only these)
+                        got += static_cast<long long>(e.size);
+                        dlBaseBytes_.store(got);
+                        dlBytes_.store(got);
+                        dlFilesDone_.fetch_add(1);
+                        dlRunFilesDone_.fetch_add(1);
+                        markRow(s, kFileDone);
+                    }
+                }
+                if (!ok || dlAbort_.load()) return;
+            }
+        };
+        copyDir(uri, destDir);
+    }
     if (dlAbort_.load()) {
-        if (!dlDestExisted_.load() && !dlCardGone_.load()) dropPartialFolder(destDir, dlKeepFinished_.load());
-        dlStopped_.store(true);
-        dlOk_.store(false);
+        finishAborted();
     } else {
         dlOk_.store(ok);
     }
@@ -3069,13 +3884,89 @@ void Browser::togglePause() {
     dlPaused_.store(p);
     const int pid = dlPid_.load();
     if (pid > 0) kill(pid, p ? SIGSTOP : SIGCONT);
+    if (!p) resumePausedFiles();  // "Resume All": the files paused on their own rows go on too
 }
 
-void Browser::stopDownload() {
+void Browser::stopDownload(int mode) {
+    dlStopMode_.store(mode);
     dlAbort_.store(true);
     dlStopped_.store(true);
     const int pid = dlPid_.load();
     if (pid > 0) kill(pid, SIGKILL);
+}
+
+void Browser::pauseFile(int file) {
+    if (!dlActive_.load() || file < 0) return;
+    bool bump = false;
+    {
+        std::lock_guard<std::mutex> lk(dlFilesMutex_);
+        if (file >= static_cast<int>(dlFiles_.size())) return;
+        DownloadFile& f = dlFiles_[static_cast<std::size_t>(file)];
+        if (f.state == kFileWaiting) {
+            f.state = kFilePaused;  // passed over until resumed
+            bump = true;
+        } else if (f.state == kFileActive && dlCurIndex_.load() == file) {
+            dlCurCmdFile_.store(file);  // (the file first: a late command never hits the next one)
+            dlCurCmd_.store(1);         // the running file: its transfer ends, the next one starts
+            return;
+        } else {
+            return;  // done / failed / stopped / already paused: nothing to pause
+        }
+    }
+    if (bump) dlFilesSerial_.fetch_add(1);
+}
+
+void Browser::resumeFile(int file) {
+    if (!dlActive_.load() || file < 0) return;
+    bool bump = false;
+    {
+        std::lock_guard<std::mutex> lk(dlFilesMutex_);
+        if (file >= static_cast<int>(dlFiles_.size())) return;
+        DownloadFile& f = dlFiles_[static_cast<std::size_t>(file)];
+        if (f.state == kFilePaused || f.state == kFileStopped) {
+            f.state = kFileWaiting;  // (a stopped file comes back; its part went, so it starts over)
+            bump = true;
+        }
+    }
+    if (bump) dlFilesSerial_.fetch_add(1);
+}
+
+void Browser::stopFile(int file) {
+    if (!dlActive_.load() || file < 0) return;
+    std::string part;
+    {
+        std::lock_guard<std::mutex> lk(dlFilesMutex_);
+        if (file >= static_cast<int>(dlFiles_.size())) return;
+        DownloadFile& f = dlFiles_[static_cast<std::size_t>(file)];
+        if (f.state == kFileActive && dlCurIndex_.load() == file) {
+            dlCurCmdFile_.store(file);
+            dlCurCmd_.store(3);  // the running file: killed, its part removed by the thread
+            return;
+        }
+        if (f.state != kFileWaiting && f.state != kFilePaused) return;  // done / failed: never touched
+        f.state = kFileStopped;
+        if (f.wrotePart) part = dlLocalPath_ + "/" + f.rel + ".part";  // (this run's part: it goes)
+        dlFilesSerial_.fetch_add(1);
+    }
+    if (!part.empty()) {
+        std::error_code ec;
+        std::filesystem::remove(part, ec);  // only its unfinished part goes (one unlink, as clearFinished does)
+    }
+}
+
+void Browser::resumePausedFiles() {
+    if (!dlActive_.load()) return;
+    bool bump = false;
+    {
+        std::lock_guard<std::mutex> lk(dlFilesMutex_);
+        for (DownloadFile& f : dlFiles_) {
+            if (f.state == kFilePaused) {
+                f.state = kFileWaiting;
+                bump = true;
+            }
+        }
+    }
+    if (bump) dlFilesSerial_.fetch_add(1);
 }
 
 void Browser::settleIntoVault(DownloadJob& j) {
@@ -3087,6 +3978,7 @@ void Browser::settleIntoVault(DownloadJob& j) {
     // the vault where it is now.)
     if (!j.intoVault || fs::path(j.localPath).parent_path().filename() != ".incoming") return;
     vm.settleDownload(j.localPath);
+    j.vaultStored = true;  // (its files went into the vault: no retry can tell what is missing)
     // The list's "open" goes to the vault folder (the encrypted file is there under its real name).
     j.localPath = vm.vaultDir() + "/";
     j.isDir = true;
@@ -3155,6 +4047,17 @@ void Browser::cancelQueued(const std::string& uri) {
     status_ = "Removed from download queue";
 }
 
+void Browser::dropQueuedDownloads() {
+    dlQueue_.clear();
+    dlJobs_.erase(std::remove_if(dlJobs_.begin(), dlJobs_.end(),
+                                 [](const DownloadJob& j) { return j.state == 4; }),
+                  dlJobs_.end());
+    dlActiveJob_ = -1;  // indexes moved
+    for (std::size_t i = 0; i < dlJobs_.size(); ++i) {
+        if (dlJobs_[i].state == 0) dlActiveJob_ = static_cast<int>(i);
+    }
+}
+
 void Browser::startNextQueued() {
     if (dlActive_.load()) return;
     DownloadQueueItem item;
@@ -3165,8 +4068,7 @@ void Browser::startNextQueued() {
         auto failQueued = [&](const std::string& why) {
             for (DownloadJob& j : dlJobs_) {
                 if (j.uri == item.uri && j.state == 4) {
-                    j.state = 2;
-                    j.error = why;
+                    failJob(j, why);
                 }
             }
         };
@@ -3216,7 +4118,16 @@ bool Browser::isDownloadTarget(const std::string& path) const {
 bool Browser::retryJob(int index) {
     if (index < 0 || index >= static_cast<int>(dlJobs_.size())) return false;
     DownloadJob& j = dlJobs_[static_cast<std::size_t>(index)];
-    if (j.state != 2 && j.state != 3) return false;
+    // Failed / stopped as before; also a folder that finished with files passed over (stopped on
+    // their rows): the retry fetches only what is missing (whole files are not fetched again).
+    // Refused only when files of this job were really stored in the vault (vaultStored): there a
+    // retry cannot tell what is missing and would fetch everything again, into the vault a second
+    // time. A failed one never settled (its whole files are still there), and a stopped one that
+    // never settled starts over — where its share belongs now.
+    if (!dlmodel::jobRetryable(j)) {
+        if (j.vaultStored) status_ = "Start the download again from the share";
+        return false;
+    }
     for (const DownloadJob& o : dlJobs_) {
         if (&o != &j && o.uri == j.uri && (o.state == 0 || o.state == 4)) {
             status_ = "Already downloading or in queue: " + j.name;
@@ -3505,6 +4416,7 @@ Browser::Result Browser::poll(std::string& playPath) {
     if (dlActive_.load()) {
         // Progress: a single file from its own size; a folder from completed
         // files plus the in-flight file.
+        long long curBytes = 0;  // the in-flight file's live bytes (its row's percentage)
         if (!dlLocalPath_.empty()) {
             std::error_code sec;
             if (std::filesystem::is_regular_file(dlLocalPath_, sec)) {
@@ -3520,6 +4432,7 @@ Browser::Result Browser::poll(std::string& playPath) {
                             std::filesystem::file_size(dlCurFile_, cec));
                     }
                 }
+                curBytes = cur;
                 dlBytes_.store(dlBaseBytes_.load() + cur);
             }
         }
@@ -3544,6 +4457,22 @@ Browser::Result Browser::poll(std::string& playPath) {
         if (dlActiveJob_ >= 0 && dlActiveJob_ < static_cast<int>(dlJobs_.size())) {
             dlJobs_[dlActiveJob_].bytes = b;
             dlJobs_[dlActiveJob_].total = t;
+            // The folder's file rows: the thread's list, copied when it changed (the frame thread
+            // never reads the thread's vector live).
+            DownloadJob& j = dlJobs_[dlActiveJob_];
+            const unsigned serial = dlFilesSerial_.load();
+            if (j.isDir && serial != dlFilesShownSerial_) {
+                dlFilesShownSerial_ = serial;
+                std::lock_guard<std::mutex> lk(dlFilesMutex_);
+                j.files = dlFiles_;
+                j.listing = dlListing_;
+                j.listFailed = dlListFailed_;
+            }
+            // The in-flight file's live bytes, for its row's percentage (the frame thread's own copy).
+            const int ci = dlCurIndex_.load();
+            if (ci >= 0 && ci < static_cast<int>(j.files.size()) && j.files[static_cast<std::size_t>(ci)].state == kFileActive) {
+                j.files[static_cast<std::size_t>(ci)].bytes = curBytes;
+            }
         }
         // The SD card (or USB drive) under the target pulled: stop, reported as "SD card removed".
         if (now >= dlNextDriveCheck_) {
@@ -3567,9 +4496,40 @@ Browser::Result Browser::poll(std::string& playPath) {
             DownloadJob& j = dlJobs_[dlActiveJob_];
             j.bytes = dlBytes_.load();
             j.total = dlTotal_.load();
+            if (dlVaultSettled_.load()) j.vaultStored = true;  // (its stop settled files into the vault)
             const bool gone = dlCardGone_.load() || (!dlOk_.load() && !dlStopped_.load() && removableMissing(j.localPath, true));
-            j.state = gone ? 2 : dlStopped_.load() ? 3 : (dlOk_.load() ? 1 : 2);
-            j.error = gone ? "SD card removed" : std::string();
+            if (gone) {
+                failJob(j, "SD card removed");
+            } else if (dlStopped_.load()) {
+                j.state = 3;
+                j.error.clear();
+            } else if (dlOk_.load()) {
+                j.state = 1;
+                j.error.clear();
+            } else {
+                failJob(j, "");
+            }
+            if (j.isDir) {
+                // The run is over (its thread has ended): publish what it wrote and the final counts.
+                j.written = std::move(dlWritten_);
+                j.madeDirs = std::move(dlMadeDirs_);
+                dlWritten_.clear();
+                dlMadeDirs_.clear();
+                {
+                    std::lock_guard<std::mutex> lk(dlFilesMutex_);
+                    j.files = dlFiles_;
+                    j.listing = false;
+                    j.listFailed = dlListFailed_;
+                }
+                dlFilesShownSerial_ = dlFilesSerial_.load();
+                j.filesTotal = static_cast<int>(j.files.size());
+                j.filesDone = 0;
+                j.filesStopped = 0;
+                for (const DownloadFile& f : j.files) {
+                    if (f.state == kFileDone) ++j.filesDone;
+                    else if (f.state == kFileStopped) ++j.filesStopped;
+                }
+            }
             if (!gone && !dlOk_.load() && !dlStopped_.load() && dlLoginFailed_.load()) {
                 j.error = "Needs a login: open the share in Files to sign in";
             }
@@ -3618,8 +4578,7 @@ Browser::Result Browser::poll(std::string& playPath) {
             // Queued downloads to that drive fail the same way (never sent elsewhere).
             for (DownloadJob& q : dlJobs_) {
                 if (q.state == 4 && removableMissing(q.localPath)) {
-                    q.state = 2;
-                    q.error = "SD card removed";
+                    failJob(q, "SD card removed");
                 }
             }
             dlQueue_.erase(std::remove_if(dlQueue_.begin(), dlQueue_.end(),
@@ -3646,7 +4605,12 @@ Browser::Result Browser::poll(std::string& playPath) {
 
 std::string Browser::downloadText() const {
     const long long b = dlBytes_.load();
-    const long long t = dlTotal_.load();
+    // The total as the folder's row counts it (dlmodel::folderRowTotal: the files that were not
+    // stopped) — the line says the same percentage and ETA as the row on the same page, not one
+    // that still counts the stopped files. A single file / an unlisted folder keeps its own total.
+    long long t = dlTotal_.load();
+    if (dlActiveJob_ >= 0 && dlActiveJob_ < static_cast<int>(dlJobs_.size()))
+        t = dlmodel::folderRowTotal(dlJobs_[static_cast<std::size_t>(dlActiveJob_)]);
     std::string n = dlName_;
     if (n.size() > 24) n = n.substr(0, 23) + "~";
     std::string s = n + "  ";

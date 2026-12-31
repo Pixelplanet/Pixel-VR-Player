@@ -24,6 +24,7 @@
 
 #ifdef PIXELVR_HAVE_FREETYPE
 #include "ui/browser.hpp"
+#include "ui/downloads_model.hpp"
 #include "ui/thumbnail_cache.hpp"
 #endif
 
@@ -57,6 +58,7 @@
 #include <optional>
 #include <functional>
 #include <future>
+#include <set>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -147,6 +149,10 @@ private:
                     std::function<void()> onNo = nullptr);
     std::function<void()> confirmYes_;
     std::function<void()> confirmNo_;
+    // A Choice page's answer callback (-1: cancelled) and the frame serial it was shown at (the same
+    // unseen-answer guard as a Confirm page's).
+    std::function<void(int)> choicePicked_;
+    uint64_t choiceShownSerial_ = 0;
     // Frame serials against a question answering itself unseen: a dialog shown earlier in the same
     // frame loop iteration (a decoder gave up in updateStalls, before the input phase) must not be
     // answered by the press that this frame still delivers.
@@ -337,15 +343,24 @@ private:
     int updateHubNav(XrInputState& in, std::chrono::steady_clock::time_point now, int sbHover, bool hubActive);
     bool hubNavBack(XrInputState& in);  // B with the focus on the rail / header: back into the content
 
-    // Downloads tab with buttons: a focused card (D-pad / stick up / down, the laser moving onto a
-    // card), A = its main action, Y = its Options menu. Stopping a transfer asks first.
-    int dlFocus_ = -1;            // index into the jobs
+    // Downloads tab with buttons: a focused row (D-pad / stick up / down, the laser moving onto a
+    // row), A = its main action, Y = its Options menu. A folder's row opens its files (Right / the
+    // arrow, Left closes). Stopping a transfer asks first.
+    int dlFocus_ = -1;            // index into the rows given to the renderer
     std::string dlFocusUri_;      // ... and which job that is (indexes move when jobs go)
-    int dlFocusPos_ = 0;          // its place in the shown list (kept when the job goes)
+    std::string dlFocusRel_;      // ... and which file (empty: the job's own row)
+    int dlFocusPos_ = 0;          // its place in the shown list (kept when the row goes)
     int dlHoverSeen_ = -1;
-    std::string dlMenuUri_;       // the job the Options menu was opened for
+    std::set<uint64_t> dlExpanded_;  // the open folder jobs (by job id; pruned to the live jobs)
+    std::vector<dlmodel::Row> dlRows_;  // the rows passed to the renderer, in the same order
+    std::vector<std::string> dlFooterBtns_;  // the footer buttons as built (a click reads them by label)
+    uint64_t dlMenuJobId_ = 0;       // the job the Options menu was opened for (0: none)
+    std::string dlMenuRel_;       // ... and the file (empty: the job's own row)
     void updateDownloadsNav(XrInputState& in, std::chrono::steady_clock::time_point now, int sbHover);
-    void downloadPrimaryAction(int job, XrInputState& in);  // Play / Pause / Retry
+    void downloadPrimaryAction(int row, XrInputState& in);  // Play / Pause / Retry / a file's pause
+    void toggleDownloadExpanded(uint64_t jobId);          // a folder row's arrow / Right / Left
+    void setDlFocusRow(int row);  // the focused row, with its identity (job uri, file rel)
+    bool downloadsNavHorizontal(int dx);  // Right opens a folder's files, Left closes them; true = used
     void openFinishedDownload(int job, XrInputState& in);
     // `path` is still being downloaded (or is a plain copy in the vault's download folder): not
     // played or opened; a short notice says why (naming no file). True when refused.
@@ -353,6 +368,21 @@ private:
     void openDownloadMenu();
     void chooseDownloadMenu(const std::string& opt, XrInputState& in);
     void askStopDownload();       // the running transfer: asks, then stops it (its part is deleted)
+    // A question with three or more answers (a plain list page; B / the X / closing it = Cancel,
+    // reported as -1). `focused` is the answer highlighted at once (Cancel, so a stray press is safe).
+    void askChoice(const std::string& title, const std::string& text, std::vector<std::string> options,
+                   int focused, std::function<void(int)> onPicked);
+    void cancelChoice();          // the Choice page's Cancel, wherever it was asked
+    // The rail's power button: asks before closing; while downloads run it offers to close once
+    // they are finished (closeWhenDone_, the hub's note, cancelled from the note or the button).
+    void askClosePlayer();
+    void requestCloseNow();  // Close Now: finished files stay (a vault download's are stored first)
+    bool closeWhenDone_ = false;  // close the player when the downloads are finished
+    // Close Now while a vault download's finished files are still being encrypted into the vault:
+    // the close waits for that (closeWhenDone_ then, with this note), so they are not lost.
+    bool closeWhenStored_ = false;
+    uint64_t closeFailMark_ = 0;  // the failure serial the pending close was asked at (only newer failures stop it)
+    bool mediaPlayingNow() const;  // a video on a screen or music: the close asks once more first
     void performVaultLock();
     // Closes the current clip and returns the renderer to flat/mono so the hub
     // panel stops behaving as if 180/360 content were still playing.
@@ -574,6 +604,7 @@ private:
         // "yes" would fall through to whatever the Confirm page's default branch does.
         std::function<void()> confirmYes;
         std::function<void()> confirmNo;
+        std::function<void(int)> choicePicked;  // a Choice page parent keeps its question too
         uint64_t confirmShownSerial = 0;
         bool confirmFolderDl = false;
         bool confirmNetDelete = false;
