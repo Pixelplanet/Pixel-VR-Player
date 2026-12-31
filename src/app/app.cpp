@@ -12497,7 +12497,7 @@ int App::run() {
             std::vector<std::string> dbtns;
             if (browser_.downloadActive() || browser_.hasQueuedDownloads()) {
                 dbtns.push_back(browser_.downloadPaused() ? "Resume All" : "Pause All");
-                dbtns.push_back("Cancel Active");
+                dbtns.push_back("Stop Active");
             }
             dbtns.push_back("Clear Completed");
             if (closeWhenDone_ || closeWhenStored_) dbtns.push_back("Cancel Close");
@@ -12643,7 +12643,7 @@ int App::run() {
             }
             renderer_.setActiveDownloadCount(activeDlCount);
             renderer_.setClosePending(closeWhenDone_ || closeWhenStored_);
-            // The note is a compact pill in the rail's bottom band (vulkan_renderer.cpp): short
+            // The note is one line under the PIXEL VR name (vulkan_renderer.cpp): short
             // wordings, the full sentence is in the Close Player question.
             renderer_.setCloseNote(closeWhenStored_ ? "Closes when stored"
                                                     : (closeWhenDone_ ? "Closes after downloads"
@@ -13374,7 +13374,7 @@ int App::run() {
                     const std::string label =
                         (bi < static_cast<int>(dlFooterBtns_.size())) ? dlFooterBtns_[static_cast<std::size_t>(bi)] : "";
                     if (label == "Pause All" || label == "Resume All") browser_.togglePause();
-                    else if (label == "Cancel Active") askStopDownload();  // asks first
+                    else if (label == "Stop Active") askStopDownload();  // asks first
                     else if (label == "Clear Completed") browser_.clearFinished();
                     else if (label == "Cancel Close") { closeWhenDone_ = false; closeWhenStored_ = false; }
                     interacted = true;

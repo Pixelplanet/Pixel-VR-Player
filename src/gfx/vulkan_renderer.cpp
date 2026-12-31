@@ -13788,7 +13788,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
 
         // The Close Player power button: the top row, right of the PIXEL VR name (powerCx_ is
         // measured from the name in drawRailText). Quiet at rest; its own glow under the laser or
-        // the button focus, and a small accent mark while a close is pending.
+        // the button focus, and in the accent colour while a close is pending.
         {
             const UiRect pb = hub::powerButton(powerCx_);
             const bool pHov = (browserSidebarHovered_ == hub_rail::kPowerId);
@@ -13801,11 +13801,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                 drawControl(vpPanel, pb, ps, tok::kRadiusM);
             }
             drawUiElement(vpPanel, pb.cx, pb.cy, 0.017f, 0.017f, UiShape::Power,
-                          (pHov || pFocus) ? themeTextCol : textSecondaryCol);
-            if (closePending_) {
-                drawUiElement(vpPanel, pb.cx + pb.hw * 0.75f, pb.cy + pb.hh * 0.75f, 0.006f, 0.006f,
-                              UiShape::RoundedBox, themeAccentCol, 1.0f);
-            }
+                          closePending_ ? accentTextCol : (pHov || pFocus) ? themeTextCol : textSecondaryCol);
         }
 
         // Active primary section: 0=Files, 1=Downloads, 2=Settings, 3=Music
@@ -15321,7 +15317,7 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
                         continue;
                     }
                     const char* caption = (b == 1)
-                        ? (state == 0 ? "Cancel" : (state == 4 ? "Unqueue" : "Remove"))
+                        ? (state == 0 ? "Stop" : (state == 4 ? "Unqueue" : "Remove"))
                         : (state == 2 || state == 3) ? "Retry"
                         : (it.paused ? "Resume" : "Pause");
                     drawFitCentered(r.cx, r.cy - 0.040f, r.hw * 2.0f + 0.02f, scBadge, slateCol, caption);
@@ -17654,33 +17650,18 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
     }
 
     // =========================================================================
-    // The pending-close note: a compact pill in the rail's bottom band, on every hub page (not over
-    // the keyboard or the share form). The band from the rail's lowest button (its floor is -0.515,
-    // which hub_rail.hpp keeps every rail item above) down to the panel's edge (-0.56) is free on
-    // every page, and a press there hit-tests no control — so the note covers nothing, and nothing
-    // hidden shows through it. It stays up while a toast shows (another band: the toast is the newer
-    // message, the note the standing one).
+    // The pending-close note: one line in the accent colour under the PIXEL VR name, beside the power
+    // button it belongs to (which is lit meanwhile), on every hub page (not over the keyboard or the
+    // share form). The band between the name and the first tab (0.394 .. 0.437) is free on every
+    // page and a press there hits no control, so the note covers nothing.
     // =========================================================================
     if (drawPanelUi && closeNoteShown() && textReady_ && uiPipeline_ != VK_NULL_HANDLE &&
         (hubOpen || actionMenu_.visible) && !(actionMenu_.visible && actionMenu_.page == menupage::ShareEditor)) {
-        const float noteSc = scCaption;
-        const float cx = -0.695f;   // (the rail's centre, kRailCx)
-        const float cy = -0.5375f;  // (the middle of the free band, -0.56 .. -0.515)
-        // The pill grows with the text size, never out of the band (at 175 % the caption line is
-        // 0.0385 m, inside the 0.045 m band).
-        const float hh = std::clamp(0.5f * tok::kTextCaption * tScale + 0.005f, 0.014f, 0.021f);
-        const float hw = 0.185f;    // (within the rail's glass, -0.885 .. -0.505)
-        const float accent[4] = {themeAccentCol[0], themeAccentCol[1], themeAccentCol[2], 1.0f};
         const float accentTxt[4] = {accentTextCol[0], accentTextCol[1], accentTextCol[2], 1.0f};
-        const float fill[4] = {glassControlT[0], glassControlT[1], glassControlT[2], 0.95f};
-        bindPipe(uiPipeline_);
-        drawBox(vpPanel, cx, cy, hw, hh, fill, tok::kRadiusPill, tok::kBorderRest, accent);
-        const float iconX = cx - hw + 0.024f;
-        drawUiElement(vpPanel, iconX, cy, tok::kIconS, tok::kIconS, UiShape::Power, accentTxt);
         bindPipe(textPipeline_);
         vkCmdBindDescriptorSets(commandBuffer_, VK_PIPELINE_BIND_POINT_GRAPHICS,
                                 textPipelineLayout_, 0, 1, &textSet_, 0, nullptr);
-        drawFitCentered(cx + 0.012f, cy, 2.0f * hw - 0.062f, noteSc, themeTextCol, closeNote_);
+        drawFitCentered(-0.695f, 0.4155f, 0.34f, scCaption, accentTxt, closeNote_);  // (the rail's centre)
     }
 
     // Tracked controller 3D models (lit capsule), drawn before the laser/cursor.

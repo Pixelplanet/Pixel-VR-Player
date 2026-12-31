@@ -786,8 +786,8 @@ void App::askStopDownload() {
     // The name as the row shows it: the question must fit at every text size (a long name would cut
     // off the end of the text — the part that says what happens to the files).
     const std::string nm = dlmodel::fitName(j.name);
-    // A folder that already has finished files asks what happens to them (the half-loaded file
-    // always goes). Delete removes only what this run wrote, never a file that was there before.
+    // A folder that already has finished files asks what happens to them (the unfinished
+    // file always goes). Delete removes only what this run wrote, never a file that was there before.
     int finishedWritten = 0;
     if (j.isDir) {
         for (const Browser::DownloadFile& f : j.files) {
@@ -797,7 +797,7 @@ void App::askStopDownload() {
     if (j.isDir && finishedWritten > 0) {
         // Into the vault: kept files are encrypted into it, never left as plain copies.
         const std::string what = j.intoVault ? " Kept files are stored in the vault." : "";
-        askChoice("Stop Download?", "Stop \"" + nm + "\"? The half-loaded file always goes." + what,
+        askChoice("Stop Download?", "Stop \"" + nm + "\"? The unfinished file is deleted." + what,
                   {"Keep Files", "Delete Files", "Cancel"}, 2,
                   [this, jobId](int pick) {
                       if (pick < 0 || pick == 2) return;  // Cancel: the download goes on

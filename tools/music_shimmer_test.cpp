@@ -156,7 +156,7 @@ struct MusicAppTest {
     }
     // The Downloads footer buttons in panel metres: their row's y and each button's centre x and
     // half-width. (kContentCx and hub::kDownloadsFooterY live in vulkan_renderer.cpp; the row stays
-    // put while the pending-close note shows — the note keeps to the rail's bottom band.)
+    // put while the pending-close note shows — the note has its own line under the PIXEL VR name.)
     static void downloadsFooter(const VulkanRenderer& r, float& y, std::vector<float>& cx, std::vector<float>& halfW) {
         r.downloadsButtonLayout(cx, halfW);
         y = -0.44f;
@@ -4418,7 +4418,7 @@ void downloadsPages(Rig& rig, const std::string& dir) {
         std::vector<std::string> buttons;
         if (active) {
             buttons.push_back("Pause All");
-            buttons.push_back("Cancel Active");
+            buttons.push_back("Stop Active");
         }
         buttons.push_back("Clear Completed");
         if (closePending) buttons.push_back("Cancel Close");
@@ -4463,7 +4463,7 @@ void downloadsPages(Rig& rig, const std::string& dir) {
     MusicAppTest::textScale(r, 1.05f);
     // 5. Stop on a folder that has finished files: Keep Files / Delete Files / Cancel (focused).
     showDialog(menupage::Choice, "Stop Download?",
-               "Stop \"Holiday Videos\"? The half-loaded file always goes.",
+               "Stop \"Holiday Videos\"? The unfinished file is deleted.",
                {"Keep Files", "Delete Files", "Cancel"}, 2);
     settle(6);
     viewFull("stop_question");
@@ -4471,7 +4471,7 @@ void downloadsPages(Rig& rig, const std::string& dir) {
     //     it) so the sentence about the files stays visible, at 140 % text.
     showDialog(menupage::Choice, "Stop Download?",
                "Stop \"" + dlmodel::fitName("A very long holiday folder name indeed") +
-                   "\"? The half-loaded file always goes. Kept files are stored in the vault.",
+                   "\"? The unfinished file is deleted. Kept files are stored in the vault.",
                {"Keep Files", "Delete Files", "Cancel"}, 2);
     MusicAppTest::textScale(r, 1.40f);
     settle(6);
@@ -4487,8 +4487,8 @@ void downloadsPages(Rig& rig, const std::string& dir) {
     showDialog(menupage::Confirm, "Close Player?", "Close the player now?", {"Close Player", "Cancel"}, 1);
     settle(6);
     viewFull("close_plain");
-    // 8. A close pending: the note in the rail's bottom band (as app.cpp words it) and the power
-    //    button's accent mark, at 90, 105 and 140 % text.
+    // 8. A close pending: the note under the PIXEL VR name (as app.cpp words it) and the power
+    //    button in the accent colour, at 90, 105 and 140 % text.
     r.setActionMenu(VR::ActionMenuData{});
     r.setClosePending(true);
     r.setCloseNote("Closes after downloads");
@@ -4503,7 +4503,7 @@ void downloadsPages(Rig& rig, const std::string& dir) {
     viewFull("close_pending_140");
     MusicAppTest::textScale(r, 1.05f);
     // 8b. The same note on the Files page: a pending close shows on every hub page. Plus a close-up
-    //     of the rail's bottom band, where the note sits (below the rail's lowest button).
+    //     of the rail's top, where the note sits (between the name and the first tab).
     MusicAppTest::hubPage(r, 0);
     settle(6);
     viewFull("close_pending_files");
@@ -4512,7 +4512,7 @@ void downloadsPages(Rig& rig, const std::string& dir) {
         for (const CompositionLayer& cl : rig.layers) {
             if (cl.swapchain == MusicAppTest::uiChain(r)) surface = MenuSurface{cl, hub_strip::hubOutline(false).cy};
         }
-        const V3 d = surface.at(-0.695f, -0.5375f);  // (the note's band: the rail's bottom)
+        const V3 d = surface.at(-0.695f, 0.4155f);  // (the note's line)
         const float yaw = std::atan2(-d.x, -d.z), pitch = std::atan2(d.y, std::hypot(d.x, d.z));
         view("close_pending_rail", yaw, pitch, 10.0f, 1200, 500);
     }
@@ -4560,7 +4560,7 @@ void downloadsPages(Rig& rig, const std::string& dir) {
     // 10. The laser's hit-test on the list as it is drawn: each row under the ray, the folder's
     //     expand arrow (a file row has none), a stopped job's Retry button (only when the job can be
     //     retried), the footer buttons (which stay put while the pending-close note shows — the note
-    //     keeps to the rail's free bottom band, where a press hits nothing), and the scroll that
+    //     has a free line under the PIXEL VR name, where a press hits nothing), and the scroll that
     //     brings the last row up.
     {
         MusicAppTest::hubPage(r, 3);
@@ -4645,7 +4645,7 @@ void downloadsPages(Rig& rig, const std::string& dir) {
         r.scrollDownloads(-1);
         MusicAppTest::downloadRows(r, rows);
         check(scrolled && !rows.empty() && rows[0].row == 0, "downloads: the list scrolls to the last row and back");
-        // The pending-close note keeps to the rail's free bottom band: the footer buttons stay put
+        // The pending-close note has a free line under the PIXEL VR name: the footer buttons stay put
         // (and keep hitting), and a press in the note's band hits no control.
         r.setClosePending(true);
         r.setCloseNote("Closes after downloads");
@@ -4655,12 +4655,12 @@ void downloadsPages(Rig& rig, const std::string& dir) {
         const bool staysPut = std::fabs(footerY - -0.44f) < 0.001f && !cx.empty();
         aim(cx[0], footerY);
         const bool stillHits = r.downloadsButtonHovered() == 0;
-        aim(-0.695f, -0.5375f);  // (the note's band: the rail's bottom, below its lowest button)
+        aim(-0.695f, 0.4155f);  // (the note's line, between the name and the first tab)
         const bool bandMisses = r.browserSidebarHovered() == -1 && r.downloadsHovered() == -1 &&
                                 r.downloadsButtonHovered() == -1;
         lift();
         check(staysPut && stillHits && bandMisses,
-              "downloads: the pending-close note keeps to the rail's free band, the footer stays put");
+              "downloads: the pending-close note has a free line of its own, the footer stays put");
         r.setClosePending(false);
         r.setCloseNote("");
     }
