@@ -18,9 +18,11 @@
 //    apart - for 4:2:0 interlaced chroma that is exactly how the chroma rows sit.
 //
 // The owner of a decoder calls process() on its own thread for every software-decoded picture
-// (playback: MediaEngine's decode loop; frame steps and live scrub: FrameStepWorker; thumbnails and
-// the hover preview: their single-picture decoders). 2D-to-3D and everything else downstream get the
-// clean picture through the engine's frames.
+// (playback: MediaEngine's decode loop; thumbnails and the hover preview: their single-picture
+// decoders). Callers that decode ahead and throw most pictures away (seek / resume preroll, frame
+// steps, live scrub: FrameStepWorker) feed the memory with absorb() in decode order, keep the raw
+// pictures, and deinterlace only the one they show, with deinterlaceNow(). 2D-to-3D and everything
+// else downstream get the clean picture through the engine's frames.
 #pragma once
 
 #include <cstdint>
@@ -165,10 +167,19 @@ public:
     // retains the returned picture. Hardware (dma-buf) pictures are always returned unchanged.
     const AVFrame* process(const AVFrame* in, AVFrame* work);
 
-    // Feeds the comb memory with a picture that will not be shown (seek / resume preroll): the same
-    // comb check and gate decision as process(), without the deinterlacing work, so the first shown
-    // picture after a seek is already decided. Hardware and unmarked pictures cost nothing.
-    void absorb(const AVFrame* in);
+    // Feeds the comb memory with a picture, without the deinterlacing work: the same comb check and
+    // gate decision as process(), so the memory stays in decode order. Returns the gate's answer for
+    // this picture (true: it is shown deinterlaced). For pictures that are decoded ahead and mostly
+    // thrown away (seek / resume preroll, frame steps, live scrub): they only feed the memory, and
+    // the one that is shown is deinterlaced later with deinterlaceNow() and this answer. Hardware
+    // and unmarked pictures cost nothing and answer false.
+    bool absorb(const AVFrame* in);
+
+    // Deinterlaces `in` into `work` and returns `work`; returns `in` unchanged when it is not a
+    // supported interlaced picture. Does not touch the comb memory: for a picture that was fed with
+    // absorb() at decode time and whose answer says it is shown deinterlaced (frame steps and live
+    // scrub keep the raw pictures and deinterlace only the one they show).
+    const AVFrame* deinterlaceNow(const AVFrame* in, AVFrame* work);
 
     // Forget the comb memory (a new stream).
     void reset();

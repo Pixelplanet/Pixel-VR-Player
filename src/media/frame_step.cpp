@@ -148,6 +148,8 @@ using FrameRef = std::unique_ptr<AVFrame, decltype(&freeFrame)>;
 struct Picture {
     FrameRef first{nullptr, freeFrame};
     FrameRef second{nullptr, freeFrame};
+    bool deintFirst = false;   // absorb()'s decode-time answer: the picture is shown deinterlaced
+    bool deintSecond = false;
 
     int64_t timestamp() const { return first ? videoTimestamp(*first) : AV_NOPTS_VALUE; }
     // The decoder's buffers it holds.
@@ -192,6 +194,7 @@ struct Decoder {
     Clock::time_point deadline{};
     uint64_t serving = 0;  // the request being worked on; 0: decoding ahead, for none
     int64_t lastDecoded = AV_NOPTS_VALUE;
+    bool frameDeint = false;  // absorb()'s answer for the picture currently in `frame`
     bool draining = false;
     // The stock: the pictures around the shown one (references to the decoder's own buffers).
     using Stock = StepWindow<PicturePtr>;
@@ -310,24 +313,12 @@ struct Decoder {
                 const int64_t pts = videoTimestamp(*frame);
                 if (frame->decode_error_flags || (frame->flags & AV_FRAME_FLAG_CORRUPT) || pts == AV_NOPTS_VALUE ||
                     (lastDecoded != AV_NOPTS_VALUE && pts < lastDecoded)) return false;
-                // Interlaced pictures are deinterlaced on the CPU (src/media/deinterlace.hpp). The stock
-                // keeps pictures alive by reference and the work frame is reused, so a deinterlaced
-                // picture moves into a fresh frame of its own.
-                const AVFrame* use = deinterlacer.process(frame, deintWork);
-                if (use != frame) {
-                    AVFrame* keep = av_frame_alloc();
-                    if (keep != nullptr) {
-                        keep->format = use->format;
-                        keep->width = use->width;
-                        keep->height = use->height;
-                        if (av_frame_get_buffer(keep, 0) >= 0 && av_frame_copy(keep, use) >= 0) {
-                            av_frame_copy_props(keep, use);
-                            av_frame_unref(frame);
-                            av_frame_move_ref(frame, keep);
-                        }
-                        av_frame_free(&keep);
-                    }
-                }
+                // Interlaced pictures are deinterlaced on the CPU (src/media/deinterlace.hpp), but not
+                // here: the scans and the live scrub decode ahead and throw most pictures away, so this
+                // only feeds the comb memory (in decode order) and keeps the picture raw. absorb()'s
+                // answer travels with the picture; the one that is shown is deinterlaced in
+                // convertPicture, and only it pays the deinterlacing work.
+                frameDeint = deinterlacer.absorb(frame);
                 lastDecoded = pts;
                 return true;
             }
@@ -346,20 +337,25 @@ struct Decoder {
 
     Picture nextPicture() {
         const auto clone = [&] { return FrameRef{av_frame_clone(frame), freeFrame}; };
-        if (source.pairFps <= 0.0) return receive() ? Picture{clone()} : Picture{};
+        if (source.pairFps <= 0.0) {
+            if (!receive()) return {};
+            return Picture{clone(), FrameRef{nullptr, freeFrame}, frameDeint, false};
+        }
         const auto index = [&](int64_t ts) {
             return frameSequentialIndex(ts * av_q2d(source.timeBase), source.pairStart, source.pairFps);
         };
         FrameRef first{nullptr, freeFrame};
+        bool firstDeint = false;
         while (receive()) {
             const long long i = index(lastDecoded);
             if (i % 2 == 0) {
                 first = clone();
+                firstDeint = frameDeint;
                 if (!first) break;
             } else if (first && index(videoTimestamp(*first)) == i - 1 &&
                        first->width == frame->width && first->height == frame->height) {
                 auto second = clone();
-                if (second) return {std::move(first), std::move(second)};
+                if (second) return {std::move(first), std::move(second), firstDeint, frameDeint};
                 break;
             }
         }
@@ -690,15 +686,30 @@ struct Decoder {
         if (lease.bytes() > 0 && step_stock::allowedBytes(step_stock::memAvailable(), stockBytes(), step_stock::budgetBytes()) < lease.bytes()) sizeStock();
     }
 
+    // The picture as it is shown: deinterlaced now when its decode-time answer (absorb() in
+    // receive()) says so. The scans and the preview kept the raw pictures, so only the shown one
+    // pays the deinterlacing work; the comb memory is not fed again (deinterlaceNow).
+    const AVFrame* shownFrame(const FrameRef& pic, bool deint) {
+        if (!deint) return pic.get();
+        return deinterlacer.deinterlaceNow(pic.get(), deintWork);
+    }
+
     VideoFrame convertPicture(const Picture& picture) {
-        VideoFrame out = convert(*picture.first);
+        VideoFrame out = convert(*shownFrame(picture.first, picture.deintFirst));
         if (picture.second) {
-            VideoFrame second = convert(*picture.second);
+            VideoFrame second = convert(*shownFrame(picture.second, picture.deintSecond));
             if (out.width == 0 || second.width == 0) return {};
             joinFrameSequentialPair(out, second, source.rightFirst);
             out = std::move(second);
         }
         return out;
+    }
+
+    // Publishes how many pictures the deinterlacer actually worked on (the shown ones) into the
+    // shared stats, for the tests.
+    void publishDeint() {
+        std::lock_guard<std::mutex> lock(state.mutex);
+        state.stats.deinterlaced = static_cast<int>(deinterlacer.stats().deinterlaced);
     }
 
     // Live scrub (direction 0): a picture at or before the anchor, cheaply. A new GOP is entered by a
@@ -821,6 +832,7 @@ FrameStepWorker::FrameStepWorker(Source source) : state_(std::make_shared<State>
             if (!wanted()) {
                 lock.unlock();
                 const bool worked = decoder.workAhead();
+                decoder.publishDeint();
                 lock.lock();
                 if (worked) continue;
                 if (!state->cv.wait_for(lock, decoder.idleWait(), wanted)) {
@@ -836,6 +848,7 @@ FrameStepWorker::FrameStepWorker(Source source) : state_(std::make_shared<State>
             lock.unlock();
             bool same = false;
             VideoFrame result = req.direction == 0 ? decoder.preview(req, same) : decoder.decode(req);
+            decoder.publishDeint();
             lock.lock();
             if (!state->stop.load() && state->current.load() == req.id) {
                 state->result = std::move(result);

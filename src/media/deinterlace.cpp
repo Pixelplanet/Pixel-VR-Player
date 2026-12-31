@@ -264,6 +264,45 @@ struct Deinterlacer::Impl {
         stats.active = active;
         return active;
     }
+
+    // The deinterlacing work itself, shared by process() and deinterlaceNow(): `in` is a supported
+    // interlaced picture (picInfo filled as `info`) that is shown deinterlaced. Fills `work` and
+    // returns it (or `in` when the work frame cannot be allocated).
+    const AVFrame* render(const AVFrame& in, AVFrame* work, const PicInfo& info) {
+        if (work->data[0] == nullptr || work->format != in.format || work->width != info.w ||
+            work->height != info.h) {
+            av_frame_unref(work);
+            work->format = in.format;
+            work->width = info.w;
+            work->height = info.h;
+            if (av_frame_get_buffer(work, 0) < 0) return &in;
+        }
+        // av_frame_copy_props APPENDS side data and keeps metadata keys the source lacks; the work frame
+        // is reused across pictures, so clear the previous picture's first - a decoder that attaches side
+        // data to every picture (MPEG-2 pan-scan, TV captions / timecode) would otherwise pile it up for
+        // the whole playback, and readers would get the first, stale entry.
+        while (work->nb_side_data > 0) av_frame_remove_side_data(work, work->side_data[0]->type);
+        av_dict_free(&work->metadata);
+        av_frame_copy_props(work, &in);
+        work->flags &= ~(AV_FRAME_FLAG_INTERLACED | AV_FRAME_FLAG_TOP_FIELD_FIRST);
+
+        const int stillThreshold = deinterlace::kStillBlockScore * info.scale;
+        for (int p = 0; p < 3; ++p) {
+            const int pw = p == 0 ? info.w : ceilShift(info.w, info.desc->log2_chroma_w);
+            const int ph = p == 0 ? info.h : ceilShift(info.h, info.desc->log2_chroma_h);
+            if (pw < 1 || ph < 1) continue;
+            if (info.step == 1) {
+                deinterlacePlane<uint8_t>(in.data[p], in.linesize[p], work->data[p], work->linesize[p], pw,
+                                          ph, info.keepParity, stillThreshold);
+            } else {
+                deinterlacePlane<uint16_t>(reinterpret_cast<const uint16_t*>(in.data[p]), in.linesize[p] / 2,
+                                           reinterpret_cast<uint16_t*>(work->data[p]), work->linesize[p] / 2,
+                                           pw, ph, info.keepParity, stillThreshold);
+            }
+        }
+        ++stats.deinterlaced;
+        return work;
+    }
 };
 
 Deinterlacer::Deinterlacer() : impl_(new Impl) {}
@@ -279,48 +318,24 @@ const AVFrame* Deinterlacer::process(const AVFrame* in, AVFrame* work) {
     if (in == nullptr || work == nullptr) return in;
     PicInfo info;
     if (!im.decide(*in, info)) return in;  // not marked, not checkable, or really progressive
-
-    if (work->data[0] == nullptr || work->format != in->format || work->width != info.w ||
-        work->height != info.h) {
-        av_frame_unref(work);
-        work->format = in->format;
-        work->width = info.w;
-        work->height = info.h;
-        if (av_frame_get_buffer(work, 0) < 0) return in;
-    }
-    // av_frame_copy_props APPENDS side data and keeps metadata keys the source lacks; the work frame
-    // is reused across pictures, so clear the previous picture's first - a decoder that attaches side
-    // data to every picture (MPEG-2 pan-scan, TV captions / timecode) would otherwise pile it up for
-    // the whole playback, and readers would get the first, stale entry.
-    while (work->nb_side_data > 0) av_frame_remove_side_data(work, work->side_data[0]->type);
-    av_dict_free(&work->metadata);
-    av_frame_copy_props(work, in);
-    work->flags &= ~(AV_FRAME_FLAG_INTERLACED | AV_FRAME_FLAG_TOP_FIELD_FIRST);
-
-    const int stillThreshold = deinterlace::kStillBlockScore * info.scale;
-    for (int p = 0; p < 3; ++p) {
-        const int pw = p == 0 ? info.w : ceilShift(info.w, info.desc->log2_chroma_w);
-        const int ph = p == 0 ? info.h : ceilShift(info.h, info.desc->log2_chroma_h);
-        if (pw < 1 || ph < 1) continue;
-        if (info.step == 1) {
-            deinterlacePlane<uint8_t>(in->data[p], in->linesize[p], work->data[p], work->linesize[p], pw,
-                                     ph, info.keepParity, stillThreshold);
-        } else {
-            deinterlacePlane<uint16_t>(reinterpret_cast<const uint16_t*>(in->data[p]), in->linesize[p] / 2,
-                                       reinterpret_cast<uint16_t*>(work->data[p]), work->linesize[p] / 2,
-                                       pw, ph, info.keepParity, stillThreshold);
-        }
-    }
-    ++im.stats.deinterlaced;
-    return work;
+    return im.render(*in, work, info);
 }
 
-void Deinterlacer::absorb(const AVFrame* in) {
+bool Deinterlacer::absorb(const AVFrame* in) {
     Impl& im = *impl_;
-    if (in == nullptr) return;
+    if (in == nullptr) return false;
     ++im.stats.seen;
     PicInfo info;
-    im.decide(*in, info);  // the comb memory is fed; no deinterlacing work
+    return im.decide(*in, info);  // the comb memory is fed; no deinterlacing work
+}
+
+const AVFrame* Deinterlacer::deinterlaceNow(const AVFrame* in, AVFrame* work) {
+    Impl& im = *impl_;
+    if (in == nullptr || work == nullptr) return in;
+    if ((in->flags & AV_FRAME_FLAG_INTERLACED) == 0) return in;
+    PicInfo info;
+    if (!picInfo(*in, info)) return in;  // hardware / unsupported / too small: unchanged, memory untouched
+    return im.render(*in, work, info);
 }
 
 namespace deinterlace {

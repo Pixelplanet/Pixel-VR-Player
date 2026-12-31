@@ -21,6 +21,7 @@
 #include "media/h264_sps.hpp"
 
 #ifdef PIXELVR_HAVE_MEDIA
+#include "media/frame_step.hpp"
 #include "media/media_engine.hpp"
 #include "media/scrub_preview.hpp"
 #include "ui/thumbnail_cache.hpp"
@@ -604,6 +605,105 @@ void thumbCheck(const std::string& path) {
         expect("thumbnail card: picture is clean", c < 0.02, true);
     }
     expect("thumbnail card: a picture comes", got, true);
+}
+
+// Frame steps and the live scrub over an interlaced file, through the real FrameStepWorker
+// (src/media/frame_step.cpp): the shown picture is deinterlaced, and only it pays for it. A step to
+// a picture decodes the whole run-up from the keyframe and throws most of it away; those pictures
+// must only feed the comb memory (absorb in receive()), not be deinterlaced and copied - the worker
+// keeps the raw pictures and deinterlaces the shown one in convertPicture (deinterlaceNow).
+void frameStepCheck(const std::string& path) {
+    AVFormatContext* fmt = nullptr;
+    if (avformat_open_input(&fmt, path.c_str(), nullptr, nullptr) < 0) return;
+    if (avformat_find_stream_info(fmt, nullptr) < 0) {
+        avformat_close_input(&fmt);
+        return;
+    }
+    const int vIdx = av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    AVStream* st = vIdx >= 0 ? fmt->streams[vIdx] : nullptr;
+    const AVCodec* dec = st != nullptr ? softwareDecoderFor(st->codecpar->codec_id) : nullptr;
+    AVCodecContext* ctx = dec != nullptr ? avcodec_alloc_context3(dec) : nullptr;
+    if (ctx != nullptr) ctx->thread_count = 2;
+    // The anchor: the 20th picture's timestamp, so a step to it scans the run-up from the keyframe
+    // (21 pictures decoded) and shows one.
+    int64_t anchor = AV_NOPTS_VALUE;
+    if (ctx == nullptr || avcodec_parameters_to_context(ctx, st->codecpar) < 0 ||
+        avcodec_open2(ctx, dec, nullptr) < 0) {
+        avcodec_free_context(&ctx);
+        avformat_close_input(&fmt);
+        expect("frame step: the file decodes for the anchor", false, true);
+        return;
+    }
+    {
+        AVPacket* pk = av_packet_alloc();
+        AVFrame* frame = av_frame_alloc();
+        bool draining = false;
+        for (int n = 0; n <= 20;) {
+            const int rc = avcodec_receive_frame(ctx, frame);
+            if (rc == AVERROR(EAGAIN) && !draining) {
+                if (av_read_frame(fmt, pk) < 0) {
+                    draining = true;
+                    avcodec_send_packet(ctx, nullptr);
+                    continue;
+                }
+                if (pk->stream_index == vIdx) avcodec_send_packet(ctx, pk);
+                av_packet_unref(pk);
+                continue;
+            }
+            if (rc != 0) break;
+            if (n == 20) anchor = videoTimestamp(*frame);
+            ++n;
+            av_frame_unref(frame);
+        }
+        av_packet_free(&pk);
+        av_frame_free(&frame);
+    }
+    avcodec_free_context(&ctx);
+    const AVRational timeBase = st->time_base;
+    const AVCodecID codec = st->codecpar->codec_id;
+    avformat_close_input(&fmt);
+    if (anchor == AV_NOPTS_VALUE) {
+        expect("frame step: the file decodes for the anchor", false, true);
+        return;
+    }
+    FrameStepWorker worker(FrameStepWorker::Source{path, vIdx, timeBase, codec, 0.0, 0.0, false});
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    const auto take = [&](VideoFrame& out, bool* same) {
+        for (int i = 0; i < 500; ++i) {
+            if (worker.take(out, same)) return true;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return false;
+    };
+    // A step forward to the anchor: the scan decodes the 21-picture run-up, shows one picture.
+    worker.request(anchor, 1, deadline);
+    VideoFrame out;
+    const bool got = take(out, nullptr);
+    expect("frame step: a picture comes", got && out.width > 0, true);
+    if (got && out.width > 0) {
+        const double c = combScoreOfNv12(out);
+        std::printf("      frame step: shown picture comb %.4f\n", c);
+        expect("frame step: the shown picture is deinterlaced (clean)", c < 0.02, true);
+    }
+    const int deintStep = worker.stats().deinterlaced;
+    std::printf("      frame step: %d pictures deinterlaced for a step that decoded 21\n", deintStep);
+    expect("frame step: only the shown picture paid the deinterlacing", deintStep >= 1 && deintStep <= 3, true);
+    // The live scrub at rest (creep): decodes on towards the anchor within its budget, shows the
+    // last picture - again only that one may be deinterlaced.
+    worker.request(anchor, 0, deadline, true);
+    VideoFrame prev;
+    bool same = false;
+    const bool gotPrev = take(prev, &same);
+    if (gotPrev && prev.width > 0) {
+        const double c = combScoreOfNv12(prev);
+        std::printf("      frame step: preview picture comb %.4f\n", c);
+        expect("frame step: the preview picture is deinterlaced (clean)", c < 0.02, true);
+    }
+    const int deintPreview = worker.stats().deinterlaced - deintStep;
+    std::printf("      frame step: %d more pictures deinterlaced for the preview\n", deintPreview);
+    expect("frame step: the preview deinterlaces only what it shows", deintPreview >= 0 && deintPreview <= 3, true);
+    (void)gotPrev;
+    (void)same;
 }
 
 // Prints the comb evidence of the first marked pictures of a file: the Deinterlacer's own score
@@ -1413,28 +1513,40 @@ int main(int argc, char** argv) {
             av_frame_free(&work);
         }
         // (o) absorb() feeds the comb memory without the deinterlacing work (the seek / resume
-        //     preroll path): the gate decides on the absorbed pictures, absorb itself never
-        //     deinterlaces, and the first shown picture after them is already decided.
+        //     preroll path, and the frame-step / scrub decode-ahead): the gate decides on the
+        //     absorbed pictures, absorb itself never deinterlaces, its answer says whether the
+        //     picture is shown deinterlaced, and deinterlaceNow() works a kept raw picture without
+        //     feeding the memory again.
         {
             Deinterlacer d;
             AVFrame* f = makeFrame(W, H, AV_PIX_FMT_YUV420P, true, true);
             AVFrame* work = av_frame_alloc();
             const auto fields = movingFields(6);
+            bool answer = false;
             for (int i = 0; i < 5; ++i) {
                 fillInterlaced(f, fields.first, fields.second, true);
-                d.absorb(f);
+                answer = d.absorb(f);
             }
             expectInt("synth: absorb never deinterlaces", static_cast<long long>(d.stats().deinterlaced), 0);
             expect("synth: absorb opens the gate", d.stats().active, true);
+            expect("synth: absorb answers yes for a combed picture", answer, true);
             fillInterlaced(f, fields.first, fields.second, true);
             expect("synth: first shown picture after absorb is deinterlaced at once", d.process(f, work) != f, true);
             expectInt("synth: absorb counted the pictures", static_cast<long long>(d.stats().seen), 6);
             for (int i = 0; i < deinterlace::kGateLowFrames; ++i) {
                 fillInterlaced(f, stillField, stillField, true);
-                d.absorb(f);
+                answer = d.absorb(f);
             }
             expect("synth: absorbed still pictures close the gate", !d.stats().active, true);
+            expect("synth: absorb answers no for a still picture", answer, false);
             expectInt("synth: absorb still never deinterlaces", static_cast<long long>(d.stats().deinterlaced), 1);
+            // deinterlaceNow (the frame-step / scrub show path): works the kept raw picture without
+            // feeding the comb memory again, whatever the gate's current state.
+            const long long seenBefore = static_cast<long long>(d.stats().seen);
+            fillInterlaced(f, fields.first, fields.second, true);
+            expect("synth: deinterlaceNow deinterlaces the kept raw picture", d.deinterlaceNow(f, work) != f, true);
+            expectInt("synth: deinterlaceNow does not feed the memory", static_cast<long long>(d.stats().seen), seenBefore);
+            expectInt("synth: deinterlaceNow counted the work", static_cast<long long>(d.stats().deinterlaced), 2);
             av_frame_free(&f);
             av_frame_free(&work);
         }
@@ -1641,6 +1753,7 @@ int main(int argc, char** argv) {
         std::printf("-- the other screens\n");
         scrubCheck(file("h264_256x144i.mp4"));
         thumbCheck(file("h264_384x216i.mp4"));
+        frameStepCheck(file("h264_256x144i.mp4"));
     }
 #endif  // PIXELVR_HAVE_MEDIA
 
