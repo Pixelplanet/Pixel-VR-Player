@@ -86,6 +86,8 @@ public:
         std::string inBuf, outBuf;
         bool moreInput = false;    // more of its lines wait for the next update()
         bool cutOff = false;       // killed for what it did: nothing more is read from it
+        bool toldUnread = false;   // the log has it that a line of this start could not be used
+        std::chrono::steady_clock::time_point readAgainAt{};  // it took too long: others and the picture come first
         std::chrono::steady_clock::time_point exitedAt{};  // its process is gone (its last lines are still read)
         bool helloDone = false;
         bool stopping = false;

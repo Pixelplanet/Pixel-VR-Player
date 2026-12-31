@@ -38,6 +38,9 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 constexpr size_t kMaxLine = 1u << 20;          // one message
+// ... and its JSON values: a megabyte of numbers would take many frames' time. The largest message there is, a
+// ui.timeline with the 4000 segments that are used, has 16000.
+constexpr size_t kMaxValues = 20000;
 constexpr size_t kReadBytes = 256u << 10;      // of one plugin in one update(), the rest waits for the next one
 constexpr int kReadLines = 200;                // the same, for many short lines
 constexpr auto kReadTime = std::chrono::milliseconds(2);     // the same, for lines that are slow to handle
@@ -608,7 +611,8 @@ void PluginHost::start(Plugin& p) {
     fcntl(p.fromFd, F_SETFL, fcntl(p.fromFd, F_GETFL) | O_NONBLOCK);
     p.inBuf.clear();
     p.outBuf.clear();
-    p.moreInput = p.cutOff = false;
+    p.moreInput = p.cutOff = p.toldUnread = false;
+    p.readAgainAt = {};
     p.exitedAt = {};
     p.helloDone = false;
     p.stopping = false;
@@ -716,7 +720,8 @@ void PluginHost::flush(Plugin& p) {
 // A share of what the plugin wrote, so that a busy one cannot hold the frame. The rest stays in inBuf and in the
 // pipe (a full pipe makes the plugin wait) and comes in the next updates: nothing is dropped.
 void PluginHost::readFrom(Plugin& p) {
-    if (p.fromFd < 0 || p.cutOff) return;
+    const auto began = Clock::now();
+    if (p.fromFd < 0 || p.cutOff || (began < p.readAgainAt && p.exitedAt == Clock::time_point{})) return;
     p.moreInput = true;
     char buf[65536];
     for (size_t got = 0; got < kReadBytes && p.inBuf.size() <= kMaxLine;) {
@@ -747,6 +752,8 @@ void PluginHost::readFrom(Plugin& p) {
         start = nl + 1;
     }
     p.inBuf.erase(0, start);
+    // One line can take longer than all of them may: over time a plugin still gets no more than a fifth.
+    if (const auto took = Clock::now() - began; took > kReadTime) p.readAgainAt = Clock::now() + 4 * took;
     if (tooLong) {
         PIXELVR_LOG_WARN("Plugin %s sent a line over 1 MiB; restarting it", p.id.c_str());
         cutOff(p);
@@ -755,7 +762,14 @@ void PluginHost::readFrom(Plugin& p) {
 
 void PluginHost::handleLine(Plugin& p, const std::string& line) {
     pvrjson::Value m;
-    if (!pvrjson::parse(line, m) || m.type != pvrjson::Value::Type::Object) return;
+    if (!pvrjson::parse(line, m, kMaxValues) || m.type != pvrjson::Value::Type::Object) {
+        if (!p.toldUnread) {
+            PIXELVR_LOG_WARN("Plugin %s sent a line that is not a JSON object or has over %zu values; such lines are ignored",
+                             p.id.c_str(), kMaxValues);
+        }
+        p.toldUnread = true;
+        return;
+    }
     const std::string type = m.getString("type");
     const pvrjson::Value* id = m.get("id");
     const bool ui = p.hasPermission("ui");

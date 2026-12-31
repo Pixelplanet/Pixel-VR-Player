@@ -62,6 +62,7 @@ struct Parser {
     std::string_view s;
     size_t i = 0;
     int depth = 0;
+    size_t left = SIZE_MAX;  // values that may still come
 
     void ws() {
         while (i < s.size() && (s[i] == ' ' || s[i] == '\n' || s[i] == '\r' || s[i] == '\t')) ++i;
@@ -83,12 +84,11 @@ struct Parser {
         if (i >= s.size() || s[i] != '"') return false;
         ++i;
         while (i < s.size()) {
-            const char c = s[i++];
-            if (c == '"') return true;
-            if (c != '\\') {
-                out += c;
-                continue;
-            }
+            const size_t from = i;
+            while (i < s.size() && s[i] != '"' && s[i] != '\\') ++i;
+            out.append(s.substr(from, i - from));  // (at once: some strings are a megabyte)
+            if (i >= s.size()) return false;
+            if (s[i++] == '"') return true;
             if (i >= s.size()) return false;
             const char e = s[i++];
             switch (e) {
@@ -118,7 +118,8 @@ struct Parser {
         return false;
     }
     bool value(Value& v) {
-        if (++depth > 64) return false;
+        if (++depth > 64 || left == 0) return false;
+        --left;
         ws();
         if (i >= s.size()) return false;
         const char c = s[i];
@@ -197,8 +198,11 @@ struct Parser {
 
 }  // namespace detail
 
-inline bool parse(std::string_view text, Value& out) {
+// With more than `maxValues` values in it (every number, string, list, ... counts) it stops there and returns false:
+// text from others can be all "0,0,0,...", and each value costs far more time and memory than its two characters.
+inline bool parse(std::string_view text, Value& out, size_t maxValues = SIZE_MAX) {
     detail::Parser p{text};
+    p.left = maxValues;
     out = Value{};
     return p.value(out);
 }

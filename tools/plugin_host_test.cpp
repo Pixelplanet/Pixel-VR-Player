@@ -58,16 +58,16 @@ int findPlugin(const PluginHost& host, const std::string& id) {
     return -1;
 }
 
-// A plugin that writes far more than fits into a frame, next to one that says a little, and two with very long lines.
+// A plugin that writes far more than fits into a frame, next to one that says a little, and some with very long lines.
 void busyPlugins() {
     char tmpl[] = "/tmp/pvrplugbusy.XXXXXX";
     const char* tmp = mkdtemp(tmpl);
     if (!tmp) return check(false, "a temporary folder");
     setenv("HOME", tmp, 1);
     const fs::path plugins = PluginHost::pluginsDir();
-    const auto add = [&](const std::string& id, const std::string& program) {
+    const auto add = [&](const std::string& id, const std::string& program, const std::string& permissions = "") {
         writeFile(plugins / id / "plugin.json", R"({"id":")" + id + R"(","name":")" + id +
-                  R"(","api":1,"exec":["python3","-u","run.py"],"permissions":["playback","control"]})");
+                  R"(","api":1,"exec":["python3","-u","run.py"],"permissions":["playback","control")" + permissions + "]}");
         writeFile(plugins / id / "run.py", "import json, sys, time\n"
                   "def send(o): sys.stdout.write(json.dumps(o) + '\\n')\n"
                   "send({'type': 'hello', 'api': 1})\n" + program);
@@ -90,8 +90,21 @@ void busyPlugins() {
                      "    time.sleep(0.02)\n");
     add("test.fits", "send({'type': 'status', 'text': 'C' * 1000000})\ntime.sleep(60)\n");
     add("test.long", "send({'type': 'status', 'text': 'B' * 1500000})\nsend({'type': 'status', 'text': 'after'})\ntime.sleep(60)\n");
+    // Lines that are allowed to be that long, but would take many frames' time to read: as many values as fit. The
+    // largest timeline that is used is still taken, one with too many values is not.
+    add("test.many", "send({'type': 'status', 'text': 'largest'})\n"
+                     "send({'type': 'ui.timeline', 'screen': 0, 'media': 'm1', 'tracks': [{'id': 'h', 'label': 'x', 'segments':"
+                     " [[i * 250, i * 250 + 250, 0.5] for i in range(4000)]}]})\n"
+                     "send({'type': 'status', 'text': 'too many', 'a': [0] * 20000})\n"
+                     "for i in range(8):\n"
+                     "    for one in ('0', '[]', '{}', '\"\"', '1.2345678901234567890123456789e-300'):\n"
+                     "        sys.stdout.write('{\"type\":\"status\",\"text\":\"too many\",\"a\":[' +"
+                     " ','.join([one] * (1000000 // (len(one) + 1))) + ']}\\n')\n"
+                     "send({'type': 'status', 'text': 'through'})\n"
+                     "sys.stdout.flush()\n"
+                     "time.sleep(60)\n", ",\"ui\"");
     writeFile(fs::path(tmp) / ".config/pixelvr/plugins.json",
-              R"({"plugins":{"test.busy":{"enabled":true},"test.calm":{"enabled":true},)"
+              R"({"plugins":{"test.busy":{"enabled":true},"test.calm":{"enabled":true},"test.many":{"enabled":true},)"
               R"("test.fits":{"enabled":true},"test.long":{"enabled":true}}})");
     PluginHost host;
     host.init();
@@ -103,15 +116,16 @@ void busyPlugins() {
     screens[0].duration = 1e6;
     PluginAppSnapshot app;
     const int busy = findPlugin(host, "test.busy"), calm = findPlugin(host, "test.calm");
-    const int fits = findPlugin(host, "test.fits"), lng = findPlugin(host, "test.long");
-    if (busy < 0 || calm < 0 || fits < 0 || lng < 0) return check(false, "the busy test's plugins");
+    const int fits = findPlugin(host, "test.fits"), lng = findPlugin(host, "test.long"), many = findPlugin(host, "test.many");
+    if (busy < 0 || calm < 0 || fits < 0 || lng < 0 || many < 0) return check(false, "the busy test's plugins");
     int next = 0, calmSeen = 0, most = 0;
     bool inOrder = true, longRead = false, longStopped = false, fitted = false;
+    bool manyRead = false, manyThrough = false, timeline = false;
     double longest = 0.0;
     std::string calmLast;
     const auto from = std::chrono::steady_clock::now();
     const auto since = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count(); };
-    while (since() < 60.0 && (next < kControls || !fitted || !longStopped)) {
+    while (since() < 60.0 && (next < kControls || !fitted || !longStopped || !manyThrough)) {
         const double t = since();
         host.update(screens, app);
         longest = std::max(longest, since() - t);
@@ -128,6 +142,9 @@ void busyPlugins() {
         longRead = longRead || l == "after" || l[0] == 'B';
         longStopped = longStopped || host.plugins()[lng].crashes > 0;
         fitted = fitted || host.plugins()[fits].status == std::string(120, 'C');
+        manyRead = manyRead || host.plugins()[many].status == "too many";
+        manyThrough = manyThrough || host.plugins()[many].status == "through";
+        timeline = timeline || (host.plugins()[many].heat.count(0) && host.plugins()[many].heat.at(0).segments.size() == 4000);
         std::this_thread::sleep_for(std::chrono::milliseconds(3));
     }
     check(next == kControls && inOrder, "every line of a busy plugin arrives, in order, also when it ends at once (" +
@@ -138,6 +155,7 @@ void busyPlugins() {
     check(calmSeen >= 10, "the plugin next to it is still heard (" + std::to_string(calmSeen) + " times)");
     check(fitted, "a line just under 1 MiB is read");
     check(longStopped && !longRead, "a longer one is not, also when it is complete: the plugin is restarted");
+    check(timeline && manyThrough && !manyRead, "lines with too many values are left out, the largest timeline and what comes after is not");
     host.shutdownAll();
     fs::remove_all(tmp);
 }
