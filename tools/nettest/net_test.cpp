@@ -793,6 +793,46 @@ void sortTests(const Target& t) {
     b.setSortMode(0, false);  // back at the default: the folder's entry is forgotten
 }
 
+// A special page with a fixed address (Bookmarks, Playlists, the network list) keeps its own pick:
+// the order and view chosen there are stored under the page's own address, so leaving the page and
+// opening it again (or rescanning it) does not fall back to Name A-Z and the global view.
+void specialPagePrefsTests(const Target& t) {
+    const std::string tag = "sort/special: ";
+    Browser c;
+    c.addBookmark(t.dir.string(), "one");
+    c.addBookmark((t.dir / "Long Clips").string(), "two");
+    if (!navigate(c, "bookmarks://")) {
+        check(false, tag + "the Bookmarks page opens");
+        return;
+    }
+    c.setSortMode(1, true);  // Newest, reversed, picked on the page
+    c.setViewMode(2);        // and its own view (the global view here is 0)
+    navigate(c, t.dir.string());  // leave the page
+    const bool back = navigate(c, "bookmarks://");
+    check(back && c.sortMode() == 1 && c.sortReversed() && c.viewMode() == 2,
+          tag + "Bookmarks keeps the order and view picked there when it is left and opened again",
+          "now sort " + std::to_string(c.sortMode()) + (c.sortReversed() ? " reversed" : "") + ", view " +
+              std::to_string(c.viewMode()));
+    c.rescan();  // a rescan of the page (a bookmark removed, say) keeps them too
+    pumpUntil(c, [&] { return !c.isScanning(); }, 30);
+    check(c.sortMode() == 1 && c.sortReversed() && c.viewMode() == 2, tag + "a rescan of the page keeps them",
+          "now sort " + std::to_string(c.sortMode()) + (c.sortReversed() ? " reversed" : "") + ", view " +
+              std::to_string(c.viewMode()));
+    // Back at the defaults: the page's entry is forgotten, nothing is left stored for it.
+    c.setViewMode(0);
+    c.setSortMode(0, false);
+    navigate(c, t.dir.string());
+    const bool back2 = navigate(c, "bookmarks://");
+    check(back2 && c.sortMode() == 0 && !c.sortReversed() && c.viewMode() == 0,
+          tag + "back at the default, the page starts at Name A-Z and the global view again",
+          "now sort " + std::to_string(c.sortMode()) + (c.sortReversed() ? " reversed" : "") + ", view " +
+              std::to_string(c.viewMode()));
+    // Leave no bookmarks behind for the later sections.
+    navigate(c, t.dir.string());
+    c.removeBookmark(t.dir.string());
+    c.removeBookmark((t.dir / "Long Clips").string());
+}
+
 // ---------------------------------------------------------------------------------------------
 // 4. Playback (MediaEngine over the network)
 // ---------------------------------------------------------------------------------------------
@@ -5382,7 +5422,10 @@ int main(int argc, char** argv) {
         networkListTests();
         if (have("smb-dots")) hiddenAttrTests();
     });
-    section("sort", "sorting", [&] { for (const char* id : four) sortTests(target(id)); });
+    section("sort", "sorting", [&] {
+        for (const char* id : four) sortTests(target(id));
+        if (have("smb-guest")) specialPagePrefsTests(target("smb-guest"));
+    });
     section("play", "playback", [&] {
         for (const char* id : five) playTests(target(id));
         for (const char* id : four) dropOpenTests(target(id));
