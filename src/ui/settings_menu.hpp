@@ -451,19 +451,9 @@ public:
     int uiOpacityIdx() const { return uiOpacityIdx_; }
     int panelStyle() const { return uiOpacityIdx_; }
     float uiOpacity() const;
-    // File browser sort order: 0 = name, 1 = newest first, 2 = largest first.
-    // Reversed flips it (Z-A, oldest first, smallest first); off keeps old configs as they were.
-    int browserSort() const { return browserSort_; }
-    bool browserSortReversed() const { return browserSortRev_; }
-    void setBrowserSort(int s) { browserSort_ = ((s % 3) + 3) % 3; saveConfig(); refresh(); }
-    // Both at once, so a click saves the config only once.
-    void setBrowserSort(int s, bool rev) {
-        browserSort_ = ((s % 3) + 3) % 3;
-        browserSortRev_ = rev;
-        saveConfig();
-        refresh();
-    }
-    // Browser view mode is changed from the file browser header (not a settings row).
+    // File browser view mode: the view folders without their own choice get (the per-folder order
+    // and view live in FolderPrefs; the old global sort order is dropped). Changed from the file
+    // browser header (not a settings row).
     int browserViewMode() const { return browserViewMode_; }
     void setBrowserViewMode(int m) { browserViewMode_ = m; saveConfig(); refresh(); }
     const std::string& quickPath() const { return quickPath_; }
@@ -779,8 +769,6 @@ private:
     void ensureShortcuts();  // defaults / migration from rail_shortcuts + jellyfin_url
     std::string legacyJellyfinUrl_;
     bool audioFollow_ = false;
-    int browserSort_ = 0;      // 0=Name, 1=Newest, 2=Largest
-    bool browserSortRev_ = false;  // true = Z-A / Oldest / Smallest
     bool listShowFormat_ = true;
     bool listShowRes_ = true;
     bool listShowSize_ = true;

@@ -92,9 +92,21 @@ public:
     // Listing order within folders and files: 0 = name, 1 = newest first,
     // 2 = largest first; reversed gives Z-A, oldest first, smallest first.
     // Folders always stay ahead of files, and folders with media ahead of empty ones.
+    // The order and the view belong to the folder shown: every folder starts at Name A-Z with
+    // the global view, and a change the user makes there is remembered for that folder only
+    // (src/app/folder_prefs.hpp). Special pages (Bookmarks, the network list, ...) keep no choice.
     void setSortMode(int mode, bool reversed = false);
     int sortMode() const { return sortMode_.load(); }
     bool sortReversed() const { return sortRev_.load(); }
+    // The view of the folder shown (0 = Large, 1 = Grid, 2 = List): its own choice, else the global one.
+    int viewMode() const { return viewMode_.load(); }
+    // The user picked a view in the folder shown (remembered for that folder, like the order).
+    void setViewMode(int mode);
+    // The global view setting: what folders without their own choice get (App, once at start-up).
+    void setViewFallback(int mode) {
+        viewFallback_.store(((mode % 3) + 3) % 3);
+        viewMode_.store(((mode % 3) + 3) % 3);
+    }
     // InstallPlugin: a local .pvrplugin file was chosen; `playPath` holds its path.
     enum class Result { None, Navigated, Play, AddSmbShare, InstallPlugin };
 
@@ -385,6 +397,9 @@ private:
     void beginScan(const std::string& location, bool isSmb,
                    bool restoreView = false,
                    const std::string& childPath = "");        // async navigate
+    // The order and view of `location` into the atomics above: the folder's own remembered choice,
+    // else Name A-Z with the global view (special pages: always the defaults, nothing remembered).
+    void loadPrefsFor(const std::string& location);
     void runScan(std::string location, bool isSmb, const std::string& playlistDir);
     void saveCurrentFolderState();
     void updateActiveFilterFor(const std::string& loc, bool isSmb);
@@ -441,8 +456,10 @@ private:
     std::string lastLocation_;  // last folder visited (local or smb), for re-open
     bool lastInSmb_ = false;
     std::vector<Entry> entries_;
-    std::atomic<int> sortMode_{0};  // read by the background scan thread
+    std::atomic<int> sortMode_{0};  // the order of the folder shown; read by the background scan thread
     std::atomic<bool> sortRev_{false};  // (also read by the scan thread)
+    std::atomic<int> viewMode_{0};     // the view of the folder shown (its own choice, else the fallback)
+    std::atomic<int> viewFallback_{0};  // the global view setting (App, once at start-up)
     int selected_ = 0;
 
     // Async directory scan (SMB discovery / large dirs) off the main thread.

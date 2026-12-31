@@ -228,8 +228,11 @@ std::shared_ptr<SshConn> sshConnect(const RemoteUri& u, const SmbShare& cred, st
     ssh_options_set(s, SSH_OPTIONS_TIMEOUT, &timeout);
     if (!cred.username.empty()) ssh_options_set(s, SSH_OPTIONS_USER, cred.username.c_str());
     // A vault server's host key never goes into the known_hosts file (that would name the server
-    // outside the vault): it is checked against the one seen first this session instead.
-    const bool vaultServer = SmbCredentialsManager::isVaultShareUri("sftp://" + u.host + ":" + std::to_string(port));
+    // outside the vault): it is checked against the one seen first this session instead. (The host
+    // arrives without its IPv6 brackets; the address check needs them back, as the addresses the
+    // browser builds carry them.)
+    const std::string hostUri = u.host.find(':') != std::string::npos ? "[" + u.host + "]" : u.host;
+    const bool vaultServer = SmbCredentialsManager::isVaultShareUri("sftp://" + hostUri + ":" + std::to_string(port));
     const std::string kh = vaultServer ? std::string("/dev/null") : knownHostsPath();
     // How errors name the server: never by its name for a vault server (they end up in the log and
     // in messages on screen).

@@ -715,59 +715,68 @@ void sortTests(const Target& t) {
     std::map<std::string, Node> byName;
     for (const Node& n : disk) byName[n.name] = n;
     const char* modeName[] = {"Name", "Newest", "Largest"};
+    // The order belongs to the folder shown now: it is picked there (setSortMode applies it at once
+    // and remembers it for that folder), and a fresh scan of the folder comes back in it.
+    if (!navigate(b, t.root)) {
+        check(false, tag + "listing");
+        return;
+    }
     for (int mode = 0; mode < 3; ++mode) {
         for (int rev = 0; rev < 2; ++rev) {
             b.setSortMode(mode, rev != 0);
-            if (!navigate(b, t.root)) {
-                check(false, tag + modeName[mode] + (rev ? " reversed" : "") + ": listing");
-                continue;
-            }
-            std::vector<std::string> got;
-            std::vector<Browser::Entry> r = rows(b);
-            struct K {
-                std::string label;
-                bool dir, media;
-                long long mtime, size;
-            };
-            std::vector<K> expect;
-            bool dirsFirst = true, seenFile = false;
-            for (const Browser::Entry& e : r) {
-                got.push_back(e.label);
-                if (!e.isDir) seenFile = true;
-                else if (seenFile) dirsFirst = false;
-                std::string name = e.label;
-                if (e.isDir) name.pop_back();
-                const auto it = byName.find(name);
-                if (it == byName.end()) {  // (a short name made by the server: the list check judges extras)
-                    got.pop_back();
-                    continue;
+            for (int pass = 0; pass < 2; ++pass) {  // 0: the listing as re-sorted, 1: after a fresh scan
+                if (pass == 1) {
+                    b.rescan();
+                    pumpUntil(b, [&] { return !b.isScanning(); }, 30);
                 }
-                expect.push_back({e.label, e.isDir, !e.isDir && isVid(name), it->second.mtime, e.isDir ? 0 : it->second.size});
-            }
-            // The documented order: folders, then files; files that are videos ahead of other files;
-            // inside that by the key (equal keys stay A-Z, also reversed).
-            std::stable_sort(expect.begin(), expect.end(), [&](const K& a, const K& c) {
-                if (a.dir != c.dir) return a.dir;
-                if (a.media != c.media) return a.media;
-                if (mode == 1 && a.mtime != c.mtime) return rev ? a.mtime < c.mtime : a.mtime > c.mtime;
-                if (mode == 2 && a.size != c.size) return rev ? a.size < c.size : a.size > c.size;
-                if (mode == 0 && rev) return c.label < a.label;
-                return a.label < c.label;
-            });
-            std::vector<std::string> want;
-            for (const K& k : expect) want.push_back(k.label);
-            std::string detail;
-            if (got != want) {
-                for (std::size_t i = 0; i < got.size() && i < want.size(); ++i) {
-                    if (got[i] != want[i]) {
-                        detail = "first difference at row " + std::to_string(i) + ": got '" + got[i] + "', expected '" + want[i] + "'";
-                        break;
+                std::vector<std::string> got;
+                std::vector<Browser::Entry> r = rows(b);
+                struct K {
+                    std::string label;
+                    bool dir, media;
+                    long long mtime, size;
+                };
+                std::vector<K> expect;
+                bool dirsFirst = true, seenFile = false;
+                for (const Browser::Entry& e : r) {
+                    got.push_back(e.label);
+                    if (!e.isDir) seenFile = true;
+                    else if (seenFile) dirsFirst = false;
+                    std::string name = e.label;
+                    if (e.isDir) name.pop_back();
+                    const auto it = byName.find(name);
+                    if (it == byName.end()) {  // (a short name made by the server: the list check judges extras)
+                        got.pop_back();
+                        continue;
                     }
+                    expect.push_back({e.label, e.isDir, !e.isDir && isVid(name), it->second.mtime, e.isDir ? 0 : it->second.size});
                 }
-                if (detail.empty()) detail = "different number of rows";
+                // The documented order: folders, then files; files that are videos ahead of other files;
+                // inside that by the key (equal keys stay A-Z, also reversed).
+                std::stable_sort(expect.begin(), expect.end(), [&](const K& a, const K& c) {
+                    if (a.dir != c.dir) return a.dir;
+                    if (a.media != c.media) return a.media;
+                    if (mode == 1 && a.mtime != c.mtime) return rev ? a.mtime < c.mtime : a.mtime > c.mtime;
+                    if (mode == 2 && a.size != c.size) return rev ? a.size < c.size : a.size > c.size;
+                    if (mode == 0 && rev) return c.label < a.label;
+                    return a.label < c.label;
+                });
+                std::vector<std::string> want;
+                for (const K& k : expect) want.push_back(k.label);
+                std::string detail;
+                if (got != want) {
+                    for (std::size_t i = 0; i < got.size() && i < want.size(); ++i) {
+                        if (got[i] != want[i]) {
+                            detail = "first difference at row " + std::to_string(i) + ": got '" + got[i] + "', expected '" + want[i] + "'";
+                            break;
+                        }
+                    }
+                    if (detail.empty()) detail = "different number of rows";
+                }
+                check(got == want && dirsFirst,
+                      tag + modeName[mode] + (rev ? ", reversed" : "") + (pass == 1 ? " (a fresh scan keeps it)" : ""),
+                      got == want ? std::to_string(got.size()) + " rows" + (dirsFirst ? "" : ", but a folder came after a file") : detail);
             }
-            check(got == want && dirsFirst, tag + modeName[mode] + (rev ? ", reversed" : ""),
-                  got == want ? std::to_string(got.size()) + " rows" + (dirsFirst ? "" : ", but a folder came after a file") : detail);
         }
     }
     // A sort chosen while the listing is open applies to the next scan the same way (App: setSortMode + rescan).
@@ -781,7 +790,47 @@ void sortTests(const Target& t) {
     const auto r2 = rows(b);
     check(!r1.empty() && r1.size() == r2.size() && r1.front().label != r2.front().label,
           tag + "reversing the active order flips the first folder", r1.empty() ? "" : r1.front().label + " vs " + r2.front().label);
-    b.setSortMode(0, false);
+    b.setSortMode(0, false);  // back at the default: the folder's entry is forgotten
+}
+
+// A special page with a fixed address (Bookmarks, Playlists, the network list) keeps its own pick:
+// the order and view chosen there are stored under the page's own address, so leaving the page and
+// opening it again (or rescanning it) does not fall back to Name A-Z and the global view.
+void specialPagePrefsTests(const Target& t) {
+    const std::string tag = "sort/special: ";
+    Browser c;
+    c.addBookmark(t.dir.string(), "one");
+    c.addBookmark((t.dir / "Long Clips").string(), "two");
+    if (!navigate(c, "bookmarks://")) {
+        check(false, tag + "the Bookmarks page opens");
+        return;
+    }
+    c.setSortMode(1, true);  // Newest, reversed, picked on the page
+    c.setViewMode(2);        // and its own view (the global view here is 0)
+    navigate(c, t.dir.string());  // leave the page
+    const bool back = navigate(c, "bookmarks://");
+    check(back && c.sortMode() == 1 && c.sortReversed() && c.viewMode() == 2,
+          tag + "Bookmarks keeps the order and view picked there when it is left and opened again",
+          "now sort " + std::to_string(c.sortMode()) + (c.sortReversed() ? " reversed" : "") + ", view " +
+              std::to_string(c.viewMode()));
+    c.rescan();  // a rescan of the page (a bookmark removed, say) keeps them too
+    pumpUntil(c, [&] { return !c.isScanning(); }, 30);
+    check(c.sortMode() == 1 && c.sortReversed() && c.viewMode() == 2, tag + "a rescan of the page keeps them",
+          "now sort " + std::to_string(c.sortMode()) + (c.sortReversed() ? " reversed" : "") + ", view " +
+              std::to_string(c.viewMode()));
+    // Back at the defaults: the page's entry is forgotten, nothing is left stored for it.
+    c.setViewMode(0);
+    c.setSortMode(0, false);
+    navigate(c, t.dir.string());
+    const bool back2 = navigate(c, "bookmarks://");
+    check(back2 && c.sortMode() == 0 && !c.sortReversed() && c.viewMode() == 0,
+          tag + "back at the default, the page starts at Name A-Z and the global view again",
+          "now sort " + std::to_string(c.sortMode()) + (c.sortReversed() ? " reversed" : "") + ", view " +
+              std::to_string(c.viewMode()));
+    // Leave no bookmarks behind for the later sections.
+    navigate(c, t.dir.string());
+    c.removeBookmark(t.dir.string());
+    c.removeBookmark((t.dir / "Long Clips").string());
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -5373,7 +5422,10 @@ int main(int argc, char** argv) {
         networkListTests();
         if (have("smb-dots")) hiddenAttrTests();
     });
-    section("sort", "sorting", [&] { for (const char* id : four) sortTests(target(id)); });
+    section("sort", "sorting", [&] {
+        for (const char* id : four) sortTests(target(id));
+        if (have("smb-guest")) specialPagePrefsTests(target("smb-guest"));
+    });
     section("play", "playback", [&] {
         for (const char* id : five) playTests(target(id));
         for (const char* id : four) dropOpenTests(target(id));

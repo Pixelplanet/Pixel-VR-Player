@@ -3,6 +3,7 @@
 #include "util/file_copy.hpp"
 #include "util/sdcard.hpp"
 #include "app/file_ops.hpp"
+#include "app/folder_prefs.hpp"
 #include "app/vault_manager.hpp"
 #include "app/vault_crypto.hpp"
 #include "app/playlist_store.hpp"
@@ -457,6 +458,15 @@ void resort_entries(std::vector<Browser::Entry>& entries, int mode, bool rev) {
 
 } // namespace
 
+// A location with its own remembered order and view: a real folder (local, SD card / USB, a share
+// folder over SMB / SFTP / WebDAV) and the special pages with a fixed address (Bookmarks,
+// Playlists, the network list). Those pages keep what they do today: a pick there is remembered
+// and survives leaving the page and a restart (for the page, not for every folder). Only the
+// vault's missing page has none: nothing about the vault may land in a plain file.
+static bool prefsApplyTo(const std::string& loc) {
+    return !loc.empty() && loc != Browser::kVaultMissing;
+}
+
 Browser::Browser() {
     const char* home = std::getenv("HOME");
     homeDir_ = (home != nullptr) ? home : "/home/steamos";
@@ -519,6 +529,25 @@ void Browser::setSortMode(int mode, bool reversed) {
     resort_entries(entries_, mode, reversed);
     selected_ = 0;
     first_ = 0;
+    // The choice counts for the folder shown only (a special page keeps none).
+    if (prefsApplyTo(location_)) FolderPrefs::instance().setOrder(location_, mode, reversed);
+}
+
+void Browser::setViewMode(int mode) {
+    mode = ((mode % 3) + 3) % 3;
+    viewMode_.store(mode);
+    // Back at the global view: no own choice any more (the entry may vanish entirely).
+    if (prefsApplyTo(location_)) {
+        FolderPrefs::instance().setView(location_, mode == viewFallback_.load() ? -1 : mode);
+    }
+}
+
+void Browser::loadPrefsFor(const std::string& location) {
+    FolderPrefs::Pref p;  // the default: Name A-Z, no own view
+    if (prefsApplyTo(location)) p = FolderPrefs::instance().prefFor(location);
+    sortMode_.store(p.sort);
+    sortRev_.store(p.rev);
+    viewMode_.store(p.view >= 0 ? p.view : viewFallback_.load());
 }
 
 void Browser::scanLocalInto(const std::string& dir, ScanResult& out) {
@@ -974,6 +1003,7 @@ void Browser::beginScan(const std::string& location, bool isSmb,
     }
     location_ = location;
     inSmb_ = isSmb;
+    loadPrefsFor(location);  // the order and view of the folder being opened (before the scan thread starts)
     if (location == kVaultMissing || VaultManager::instance().isVaultPath(location)) {
         title_ = "Vault (Private)";
     } else if (!location.empty() && location == sdCardMount()) {

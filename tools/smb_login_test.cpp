@@ -400,6 +400,55 @@ int main(int argc, char** argv) {
         m.addOrUpdateShare(vs);
         check(fileText(file).find(kVaultHost) == std::string::npos && privateUri("smb://vault.test/secret/x"),
               "made a vault share again: out of smb_shares.json, private");
+        // A vault share whose host is typed as a bracketed IPv6 address: the brackets are how the
+        // address is written, not part of the server's name, so its addresses count as private all
+        // the same (parseAddress() takes the brackets off an address; the stored host keeps them).
+        SmbShare v6 = makeShare("[fd00::10]", "secret6", "v6user", kVaultPw, true);
+        v6.vault = true;
+        check(m.addOrUpdateShare(v6), "IPv6 vault share saved");
+        check(privateUri("smb://[fd00::10]/secret6/Film.mkv") && privateUri("smb://[FD00::10]/Secret6/a/b") &&
+                  privateUri("smb://[fd00::10]/secret6"),
+              "IPv6 vault share: its bracketed addresses are private");
+        check(!privateUri("smb://[fd00::10]/other/x.mkv") && !privateUri("smb://[fd00::11]/secret6/x.mkv"),
+              "IPv6 vault share: another share of the server and another server are not");
+        check(fileText(file).find("fd00") == std::string::npos, "IPv6 vault share: not in smb_shares.json");
+        // SFTP / WebDAV: the whole server with its port.
+        SmbShare v6s = makeShare("[fd00::20]", "/srv", "v6s", kVaultPw, true);
+        v6s.protocol = "sftp";
+        v6s.port = 2222;
+        v6s.vault = true;
+        m.addOrUpdateShare(v6s);
+        SmbShare v6d = makeShare("[fd00::40]", "", "v6d", kVaultPw, true);
+        v6d.protocol = "davs";
+        v6d.vault = true;
+        m.addOrUpdateShare(v6d);
+        check(privateUri("sftp://[fd00::20]:2222/home/x/a.mkv") && !privateUri("sftp://[fd00::20]:22/home/x/a.mkv") &&
+                  !privateUri("sftp://[fd00::20]/home/x/a.mkv"),
+              "IPv6 SFTP vault share: that server and port only");
+        check(privateUri("davs://[fd00::40]/x/a.mkv") && !privateUri("davs://[fd00::41]/x/a.mkv"),
+              "IPv6 WebDAV vault share: that server only");
+        // The log filter.
+        {
+            const std::string a =
+                SmbCredentialsManager::redactForLog("Loaded smb://[fd00::10]/secret6/My Film.mkv on screen 1");
+            check(a.find("fd00") == std::string::npos && a.find("My Film") == std::string::npos &&
+                      a.find("(private)") != std::string::npos,
+                  "log: a bracketed IPv6 vault address is cut out (" + a + ")");
+            const std::string b = SmbCredentialsManager::redactForLog("Subtitles: cannot connect to fd00::20: Timeout");
+            check(b.find("fd00") == std::string::npos && b.find("(private)") != std::string::npos,
+                  "log: a bracketed vault server's bare name is replaced (" + b + ")");
+        }
+        // Signing into a share of a bracketed vault server with saving on: kept in the vault, never
+        // written to smb_shares.json (the whole server is a vault share).
+        SmbShare v6w = makeShare("[fd00::30]", "", "v6w", kVaultPw, true);
+        v6w.vault = true;
+        m.addOrUpdateShare(v6w);
+        SmbCredentialsManager::LoginTarget f6;
+        m.loginTargetFor("smb://[fd00::30]/movies/x", f6);
+        m.setSessionLogin(f6, "found6", kTypedPw);
+        m.keepSessionLogin(f6, true);
+        check(fileText(file).find("fd00") == std::string::npos,
+              "IPv6 vault server: a login saved into it stays out of smb_shares.json");
         vm.lock();  // (the next phase starts locked, like a restart)
 
         struct stat st{};

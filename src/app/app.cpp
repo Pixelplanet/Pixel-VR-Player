@@ -2,6 +2,7 @@
 #include "app/file_ops.hpp"
 #include "gfx/screen_picker_layout.hpp"
 #include "app/folder_media.hpp"
+#include "app/folder_prefs.hpp"
 #include "app/vault_crypto.hpp"
 #include "app/vault_manager.hpp"
 #include "app/subtitle_pick.hpp"
@@ -829,6 +830,10 @@ std::size_t utf16ToByteOffset(const std::string& s, int units) {
 bool App::init(const std::string& mediaPath) {
     // The fonts take about a second each: build them while the runtime starts.
     renderer_.prebuildFonts();
+    // The remembered order and view per folder (a small file, read once), and the global view
+    // setting folders without their own choice get.
+    FolderPrefs::instance().load();
+    browser_.setViewFallback(settings_.browserViewMode());
     // Before we connect: SteamVR's "Up next" launch, like Steam's own VR games.
     steamVrPrelaunch();
     if (!xr_.createInstanceAndSystem("Pixel VR Player")) {
@@ -5982,6 +5987,7 @@ void App::performVaultLock() {
             browser_.openBookmarks();  // drop the vault bookmarks from the list
         }
         browser_.forgetPrivate();  // its rows, history, bookmarks and downloads
+        FolderPrefs::instance().forgetPrivate();  // the vault folders' order and view choices (memory only)
         if (!wasOpen) browser_.setOpen(false);
     }
     browser_.clearFinished();
@@ -7018,8 +7024,10 @@ void App::scrubShareTraces(const SmbShare& s) {
     if (s.protocol == "smb" && !s.share.empty()) uri += "/" + s.share;
     if (!SmbCredentialsManager::isVaultShareUri(uri)) return;  // a normal share: nothing to hide
     // Remembered before it became a vault share: resume points and letterbox results (on disk),
-    // bookmarks (kept now, but in memory only), the SFTP host key in known_hosts.
+    // bookmarks (kept now, but in memory only), the SFTP host key in known_hosts, the order and
+    // view its folders had (folder_prefs.tsv, written while it was a normal share).
     auto priv = [](const std::string& p) { return isRemotePath(p) && SmbCredentialsManager::isVaultShareUri(p); };
+    FolderPrefs::instance().forgetVaultShare(s.protocol, s.host, s.share, s.port);
     playbackMemory_.forgetIf(priv);
     orientation_.forgetIf(priv);
     playbackMemory_.save();
@@ -9747,9 +9755,9 @@ void App::openActionMenu() {
             actionMenu_.options.push_back("New Folder");
         }
         actionMenu_.options.push_back(std::string("Sort: ") +
-                                      kBrowserSortNames[(settings_.browserSort() % 3) * 2 +
-                                                        (settings_.browserSortReversed() ? 1 : 0)]);
-        actionMenu_.options.push_back(std::string("View: ") + kViewNames[settings_.browserViewMode() % 3]);
+                                      kBrowserSortNames[(browser_.sortMode() % 3) * 2 +
+                                                        (browser_.sortReversed() ? 1 : 0)]);
+        actionMenu_.options.push_back(std::string("View: ") + kViewNames[browser_.viewMode() % 3]);
         if (browser_.onPlaylists()) return;
         actionMenu_.dividerBefore = static_cast<int>(actionMenu_.options.size());
         if (browser_.isCurrentBookmarked()) {
@@ -12012,7 +12020,7 @@ int App::run() {
             renderer_.setScreenControls(multiScreenEnabled() && slotActive(selectedScreen_), selectedScreen_ + 1,
                                         cur().muted, screensUnlocked_,
                                         screensUnlocked_ ? numbersWhileUnlocked_ : settings_.screenNumbers());
-            renderer_.setBrowserViewMode(static_cast<VulkanRenderer::BrowserViewMode>(settings_.browserViewMode()));
+            renderer_.setBrowserViewMode(static_cast<VulkanRenderer::BrowserViewMode>(browser_.viewMode()));
             renderer_.setBrowserBookmarked(browser_.isBookmarked(
                 browser_.onPlaylists() ? playlistStore_.root() : browser_.currentPath()));
             renderer_.setBrowserCanCreateFolder(browser_.canCreateFolder());
@@ -12063,8 +12071,8 @@ int App::run() {
             }
 #ifdef PIXELVR_HAVE_FREETYPE
             {
-                browser_.setSortMode(settings_.browserSort(), settings_.browserSortReversed());  // no-op when unchanged
-                renderer_.setBrowserSort(settings_.browserSort(), settings_.browserSortReversed());
+                // The order and the view belong to the folder shown (the Browser keeps them).
+                renderer_.setBrowserSort(browser_.sortMode(), browser_.sortReversed());
             }
 #endif
             if (!didInitialRecenter_ && in.headValid) {
@@ -13408,10 +13416,10 @@ int App::run() {
                                     } else if (opt.rfind("Sort: ", 0) == 0) {
                                         // Steps through all six orders (each one and its reverse: buttons alone
                                         // must reach every one); the menu stays open to show the new one.
-                                        const int s = ((settings_.browserSort() % 3) * 2 +
-                                                       (settings_.browserSortReversed() ? 1 : 0) + 1) % 6;
-                                        settings_.setBrowserSort(s / 2, s % 2 == 1);
-                                        browser_.setSortMode(settings_.browserSort(), settings_.browserSortReversed());
+                                        // The choice counts for the folder shown only.
+                                        const int s = ((browser_.sortMode() % 3) * 2 +
+                                                       (browser_.sortReversed() ? 1 : 0) + 1) % 6;
+                                        browser_.setSortMode(s / 2, s % 2 == 1);
                                         renderer_.setBrowserFirst(0);
                                         actionMenu_.options[static_cast<std::size_t>(chosen)] =
                                             std::string("Sort: ") + kBrowserSortNames[s];
@@ -13419,9 +13427,8 @@ int App::run() {
                                         xr_.triggerHaptic(renderer_.pointerHand() == 0 ? 0 : 1, 0.025f, 0.0f, 0.5f);
                                     } else if (opt.rfind("View: ", 0) == 0) {
                                         static const char* const kViewNames[3] = {"Large", "Grid", "List"};
-                                        const int mode = (settings_.browserViewMode() + 1) % 3;
-                                        settings_.setBrowserViewMode(mode);
-                                        settings_.saveConfig();
+                                        const int mode = (browser_.viewMode() + 1) % 3;
+                                        browser_.setViewMode(mode);
                                         renderer_.setBrowserViewMode(static_cast<VulkanRenderer::BrowserViewMode>(mode));
                                         renderer_.scrollBrowser(0);
                                         actionMenu_.options[static_cast<std::size_t>(chosen)] = std::string("View: ") + kViewNames[mode];
@@ -14078,11 +14085,11 @@ int App::run() {
                         cancelPick();
                         xr_.triggerHaptic(1, 0.025f, 0.0f, 0.5f);
                     } else if (pbHover >= kViewSeg && pbHover < kViewSeg + 3) {
-                        // View mode: Large (0), Grid (1), List (2), picked directly.
+                        // View mode: Large (0), Grid (1), List (2), picked directly. The choice counts
+                        // for the folder shown only.
                         const int mode = pbHover - kViewSeg;
-                        if (mode != settings_.browserViewMode()) {
-                            settings_.setBrowserViewMode(mode);
-                            settings_.saveConfig();
+                        if (mode != browser_.viewMode()) {
+                            browser_.setViewMode(mode);
                             renderer_.setBrowserViewMode(static_cast<VulkanRenderer::BrowserViewMode>(mode));
                             renderer_.scrollBrowser(0);
                         }
@@ -14090,11 +14097,10 @@ int App::run() {
                     } else if (pbHover >= kSortSeg && pbHover < kSortSeg + 3) {
                         // Sort order: Name, Newest, Largest, picked directly. Another one starts in its
                         // usual direction; the one already picked flips (Z-A, Oldest, Smallest).
-                        // (A on the focused segment comes here too.)
+                        // (A on the focused segment comes here too.) Remembered for the folder shown.
                         const int seg = pbHover - kSortSeg;
-                        if (seg != settings_.browserSort()) settings_.setBrowserSort(seg, false);
-                        else settings_.setBrowserSort(seg, !settings_.browserSortReversed());
-                        browser_.setSortMode(settings_.browserSort(), settings_.browserSortReversed());
+                        if (seg != browser_.sortMode()) browser_.setSortMode(seg, false);
+                        else browser_.setSortMode(seg, !browser_.sortReversed());
                         renderer_.setBrowserFirst(0);
                         renderer_.scrollBrowser(0);
                         xr_.triggerHaptic(1, 0.025f, 0.0f, 0.5f);

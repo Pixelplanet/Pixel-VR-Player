@@ -4,6 +4,7 @@
 
 #include "app/app.hpp"
 #include "app/folder_media.hpp"
+#include "app/folder_prefs.hpp"
 #include "app/vault_crypto.hpp"
 #include "app/vault_manager.hpp"
 #include "media/frame_step.hpp"
@@ -166,8 +167,11 @@ void App::openPicture(const std::string& path, int slot, bool startPlaying,
         auto job = std::make_shared<ScreenState::PictureListJob>();
         sc.picListJob = job;
         sc.picListPath = path;
-        const int sortMode = browser_.sortMode();
-        const bool sortRev = browser_.sortReversed();
+        // The order of the folder the picture is in (its own choice, else Name A-Z) — not whatever
+        // folder the browser happens to show meanwhile.
+        const FolderPrefs::Pref pref = FolderPrefs::instance().prefFor(folderParentOf(path));
+        const int sortMode = pref.sort;
+        const bool sortRev = pref.rev;
         std::thread([job, path, sortMode, sortRev] {
             job->list = collectFolderMedia(path, FolderMediaKind::PicturesAndClips, sortMode, sortRev);
             job->done.store(true, std::memory_order_release);
@@ -1393,8 +1397,10 @@ void App::playFolder(const std::string& path) {
                     if (dirs > 0) {  // (a folder without subfolders needs no listing: the rows are the list)
                         req.haveRows = true;
                         req.file = path;
-                        req.sortMode = browser_.sortMode();
-                        req.sortRev = browser_.sortReversed();
+                        // The order of the folder the file is in (its own choice, else Name A-Z).
+                        const FolderPrefs::Pref pref = FolderPrefs::instance().prefFor(folderParentOf(path));
+                        req.sortMode = pref.sort;
+                        req.sortRev = pref.rev;
                         const bool remote = isRemotePath(path);
                         const int cap = remote ? kPlayFolderShareDirs : kPlayFolderLocalDirs;
                         startFolderPlayJob(req, path,
@@ -1432,8 +1438,17 @@ void App::playFolderCard(const std::string& dir, FolderPlayJob::Purpose purpose,
     if (dir.empty()) return;
     PlayFolderRequest req;
     req.dir = dir;
-    req.sortMode = browser_.sortMode();
-    req.sortRev = browser_.sortReversed();
+    // The order of the folder Play Folder starts from, all the way down (its own choice, else
+    // Name A-Z); a movie folder card additionally plays its parent folder's listing in that
+    // folder's order.
+    {
+        const FolderPrefs::Pref pref = FolderPrefs::instance().prefFor(dir);
+        req.sortMode = pref.sort;
+        req.sortRev = pref.rev;
+        const FolderPrefs::Pref parent = FolderPrefs::instance().prefFor(folderParentOf(dir));
+        req.rowSortMode = parent.sort;
+        req.rowSortRev = parent.rev;
+    }
     // The folder the card lies in, as the browser shows it: a movie folder plays that listing's playlist
     // in exactly this order (else the worker lists the parent and sorts it the same way).
     {
