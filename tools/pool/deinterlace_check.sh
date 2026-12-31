@@ -28,6 +28,12 @@
 #                                     after
 #   h264_bar60x300_s200.mp4           small bright bar moving over a still background: the comb covers
 #                                     a few tiles only - a frame mean dilutes it away
+#   h264_box40_s600.mp4               low contrast: a grey box (luma step ~40 of 255) on grey, moving
+#                                     600 px/s - no single sample reaches the check's high bar
+#   h264_pan600_q25.mp4              low contrast: the sharp pan at quarter contrast
+#   h264_progmark_q25.mp4            the same low contrast as progressive picture, wrongly marked
+#   mpeg2_noise48_marked.mpg         progressive picture with heavy full-contrast noise, wrongly
+#                                     marked: diffuse noise must not read as comb lines either
 #   mpeg2_grain16_marked.mpg         progressive picture with heavy grain, wrongly marked: diffuse
 #                                     noise must not read as comb lines
 set -u
@@ -109,6 +115,24 @@ gen h264_bar60x300_s200.mp4 \
     -f lavfi -i "color=c=white:size=60x300:rate=50:duration=8" \
     -filter_complex "[0:v][1:v]overlay=x='mod(t*200\,1920)':y=390:eval=frame,tinterlace=interleave_top,format=yuv420p[out]" \
     -map "[out]" -c:v libx264 -preset veryfast -crf 18 -x264-params tff=1
+# Low-contrast interlaced material (night scenes, dim camcorder footage): the moving edge's luma step
+# stays under the check's high sample bar, so no single sample ever reaches it - a block must count
+# because the comb zone covers several neighbouring samples over the low bar. A grey box (luma step
+# ~40 of 255) on grey, moving 600 px/s (12 px per field):
+gen h264_box40_s600.mp4 \
+    -f lavfi -i "color=c=0x808080:size=1920x1080:rate=50:duration=8" \
+    -f lavfi -i "color=c=0xAFAFAF:size=400x600:rate=50:duration=8" \
+    -filter_complex "[0:v][1:v]overlay=x='mod(t*600\,1920)':y=240:eval=frame,tinterlace=interleave_top,format=yuv420p[out]" \
+    -map "[out]" -c:v libx264 -preset veryfast -crf 18 -x264-params tff=1
+# The sharp pan at quarter contrast (the whole luma range compressed to ~55 of 255), 600 px/s:
+gen h264_pan600_q25.mp4 -f lavfi -i "testsrc2=size=3840x1080:rate=50:duration=8,crop=1920:1080:x='mod(t*600\,1920)':y=0,drawgrid=w=64:h=64:t=1:c=0x303030,format=yuv420p,lutyuv=y='val*0.25+96':u='val*0.25+96':v='val*0.25+96',tinterlace=interleave_top,format=yuv420p" \
+    -c:v libx264 -preset veryfast -crf 18 -x264-params tff=1
+# Controls at the same low contrast and with heavy full-contrast noise, both progressive pictures
+# wrongly marked interlaced: the low rule must not read either of them as comb lines.
+gen h264_progmark_q25.mp4 -f lavfi -i "testsrc2=size=3840x1080:rate=25:duration=8,crop=1920:1080:x='mod(t*300\,1920)':y=0,drawgrid=w=64:h=64:t=1:c=0x303030,format=yuv420p,lutyuv=y='val*0.25+96':u='val*0.25+96':v='val*0.25+96'" \
+    -c:v libx264 -preset veryfast -crf 18 -x264-params tff=1
+gen mpeg2_noise48_marked.mpg -f lavfi -i "testsrc2=size=1440x576:rate=25:duration=8,crop=720:576:x='mod(t*150\,720)':y=0,noise=alls=48:allf=t+u,format=yuv420p" \
+    -c:v mpeg2video -flags +ilme+ildct -field_order tt -b:v 8M -pix_fmt yuv420p
 # Progressive picture with heavy grain, coded as interlaced MPEG-2 (wrongly marked): the grain must
 # not read as comb lines - diffuse noise never concentrates in one tile.
 gen mpeg2_grain16_marked.mpg -f lavfi -i "testsrc2=size=1440x576:rate=25:duration=8,crop=720:576:x='mod(t*150\,720)':y=0,noise=alls=16:allf=t+u,format=yuv420p" \

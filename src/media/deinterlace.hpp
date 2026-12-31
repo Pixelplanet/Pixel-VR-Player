@@ -50,31 +50,41 @@ inline int combScore(int center, int up1, int down1, int up2, int down2) {
 //
 // The check samples the luma plane's filled rows every fourth row (every second filled row; rows
 // without real two-apart neighbours are left out), EVERY column, in 16-sample blocks. A block counts
-// as combed when its strongest sample's comb score exceeds kCombSampleScore. The picture's score is
-// the largest combed-block share of any 64x64-pixel tile, so a small moving object scores by its own
-// area instead of being diluted by the still rest, and diffuse coding noise - which never
-// concentrates in one tile - stays under the bar. Sampling every column is what catches narrow combs
-// (a comb is only as wide as the motion between the fields); the tile maximum is what catches small
-// moving areas.
+// as combed when its strongest sample's comb score exceeds kCombSampleScore, OR when at least
+// kCombBlockLowSamples of its samples exceed kCombSampleScoreLow: a comb's score is about the edge's
+// luma step, so on low-contrast material (night scenes, dim camcorder footage) no single sample
+// reaches the high bar however wide the comb is, while the comb zone still covers many neighbouring
+// samples. Diffuse coding noise scores per sample independently, so it rarely puts several samples
+// over the low bar in one block. The picture's score is the largest combed-block share of any
+// 64x64-pixel tile, so a small moving object scores by its own area instead of being diluted by the
+// still rest, and diffuse coding noise - which never concentrates in one tile - stays under the bar.
+// Sampling every column is what catches narrow combs (a comb is only as wide as the motion between
+// the fields); the tile maximum is what catches small moving areas.
 //
-// Calibrated on the material of tools/pool/deinterlace_check.sh plus slow natural pans (75-200 px/s),
-// a 60x300 / 400x600 moving object on a still background, and heavy grain (noise=16), 60 pictures per
-// file, the Deinterlacer's own score (sample threshold kCombSampleScore):
-//   real interlaced (all formats, both field orders, 10 bit):        min 0.23, mean 0.26..1.0
-//   real interlaced, slow pans / small object (the hard cases):     min 0.05, mean 0.10..0.29
-//   progressive marked interlaced (H.264, MPEG-2, grain, low bitrate): max 0.08
+// Calibrated on the material of tools/pool/deinterlace_check.sh (40-60 pictures per file), the
+// Deinterlacer's own score (the block rule above), mean / max per file:
+//   real interlaced (all formats, both field orders, 10 bit):          mean 0.30..1.0
+//   real interlaced, slow pans / small object (the hard cases):       mean 0.13..0.47
+//     (the slow natural pan h264_pan100_mandel: mean 0.13, max 0.22, 36 of 40 pictures deinterlaced)
+//   low-contrast interlaced (luma step 40 box, quarter-contrast pan): mean 0.38..0.40
+//   progressive marked interlaced (H.264, MPEG-2, grain, low contrast,
+//     heavy full-contrast noise):                                     max 0.08
 // kGateHigh sits in the gap - above every picture the false material ever scores, below the runs the
-// real material opens on; kGateLow below the real minimum, so a static shot of a real interlaced
-// film (score near zero) switches the deinterlacer off after a few pictures - weaving a static shot
-// is lossless - and motion switches it back on. Known limits: progressive content coded as interlaced
-// with fast intra-frame motion (the decoder's own field reconstruction then carries comb-like
-// aliasing, which no spatial check can tell apart from real combs) scores up to 0.08 on this material
-// - under kGateHigh, so neither playback nor a single-picture caller deinterlaces it, but a different
-// encoder could push it over; very slow motion (about 1 px per field, e.g. a 75 px/s natural pan)
-// opens the gate only after a few pictures and what is deinterlaced keeps a subtle remainder (most
-// samples score below the still threshold and stay woven by design); and slow VERTICAL motion - a
-// comb only one or two rows tall dilutes under a tile's share - can be missed below roughly 400 px/s.
+// real material opens on; kGateLow below what the real material sustains, so a static shot of a real
+// interlaced film (score near zero) switches the deinterlacer off after a few pictures - weaving a
+// static shot is lossless - and motion switches it back on. Known limits: progressive content coded
+// as interlaced with fast intra-frame motion (the decoder's own field reconstruction then carries
+// comb-like aliasing, which no spatial check can tell apart from real combs) scores up to 0.08 on
+// this material - under kGateHigh, so neither playback nor a single-picture caller deinterlaces it,
+// but a different encoder could push it over; very dark soft pans (contrast x0.3, luma under ~110)
+// score 0.03..0.09, under the gate - their comb scores overlap coding noise, which no spatial rule
+// separates cleanly; very slow motion (about 1 px per field, e.g. a 75 px/s natural pan) opens the
+// gate only after a few pictures and what is deinterlaced keeps a subtle remainder (most samples
+// score below the still threshold and stay woven by design); and slow VERTICAL motion - a comb only
+// one or two rows tall dilutes under a tile's share - can be missed below roughly 400 px/s.
 inline constexpr int kCombSampleScore = 64;  // a block's strongest sample above this (8-bit units, scaled by depth) combs
+inline constexpr int kCombSampleScoreLow = 24;  // ...or at least kCombBlockLowSamples samples above this (scaled by depth)
+inline constexpr int kCombBlockLowSamples = 4;   // samples of one 16-sample block over the low bar that make it combed
 inline constexpr int kTileBlocks = 64;       // sampled blocks of a full 64x64 tile (4 block columns x 16 sampled rows)
 inline constexpr float kGateHigh = 0.10f;    // share above this (for kGateHighFrames pictures): deinterlace
 inline constexpr float kGateLow = 0.04f;     // below this (for kGateLowFrames pictures): pass through
@@ -87,10 +97,12 @@ inline constexpr int kStillBlockScore = 10;
 
 // The comb check of one picture, exactly as the Deinterlacer's gate sees it (for tests and
 // calibration, e.g. tools/deinterlace_test.cpp --blocks): the hottest 64x64 tile's share of combed
-// blocks (0..1). `sampleThreshold` is in 8-bit sample units and is scaled by the picture's depth.
-// Pictures that are not supported planar YUV (hardware, semi-planar, RGB) score 0; the field order
-// is read from the flags, as process() reads it.
-double combShare(const AVFrame& frame, int sampleThreshold = kCombSampleScore);
+// blocks (0..1). `sampleThreshold` / `lowThreshold` are in 8-bit sample units and are scaled by the
+// picture's depth; `lowCount` <= 0 switches the low rule off (a pure single-threshold share, for
+// calibration probes). Pictures that are not supported planar YUV (hardware, semi-planar, RGB) score
+// 0; the field order is read from the flags, as process() reads it.
+double combShare(const AVFrame& frame, int sampleThreshold = kCombSampleScore,
+                 int lowThreshold = kCombSampleScoreLow, int lowCount = kCombBlockLowSamples);
 
 class CombGate {
 public:

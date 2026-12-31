@@ -607,8 +607,9 @@ void thumbCheck(const std::string& path) {
 }
 
 // Prints the comb evidence of the first marked pictures of a file: the Deinterlacer's own score
-// (deinterlace::combShare - the hottest 64x64 tile's share of combed blocks) at several sample
-// thresholds, for calibrating the gate. Every column is sampled, as the check does.
+// (deinterlace::combShare - the hottest 64x64 tile's share of combed blocks) with the check's own
+// rule ("gate"), plus pure single-threshold shares at several sample thresholds for calibrating
+// the gate. Every column is sampled, as the check does.
 int blockProbe(const std::string& path, int maxFrames) {
     AVFormatContext* fmt = nullptr;
     if (avformat_open_input(&fmt, path.c_str(), nullptr, nullptr) < 0) return 2;
@@ -637,7 +638,7 @@ int blockProbe(const std::string& path, int maxFrames) {
     int shown = 0;
     bool draining = false;
     std::printf("-- block probe %s (tile share of combed blocks, hottest 64x64 tile)\n", path.c_str());
-    std::printf("   frame  >16    >24    >32    >48    >64    >96\n");
+    std::printf("   frame  gate    >16    >24    >32    >48    >64    >96   (gate: the check's own rule; >n: pure single-threshold shares)\n");
     while (shown < maxFrames) {
         int rc = avcodec_receive_frame(ctx, frame);
         if (rc == AVERROR(EAGAIN) && !draining) {
@@ -656,8 +657,9 @@ int blockProbe(const std::string& path, int maxFrames) {
             continue;
         }
         std::printf("   %5d ", shown);
+        std::printf("  %.4f", deinterlace::combShare(*frame));
         for (int t = 0; t < 6; ++t) {
-            std::printf("  %.4f", deinterlace::combShare(*frame, kThresholds[t]));
+            std::printf("  %.4f", deinterlace::combShare(*frame, kThresholds[t], 0, 0));
         }
         std::printf("\n");
         ++shown;
@@ -1420,6 +1422,59 @@ int main(int argc, char** argv) {
             av_frame_free(&f);
             av_frame_free(&work);
         }
+        // (p) A low-contrast comb: the moving edge's luma step (40) stays under the high sample bar,
+        //     so no single sample ever reaches it - the block counts because the comb zone covers
+        //     several neighbouring samples over the low bar. The same bars with both fields equal
+        //     (progressive content, wrongly marked) must still never be deinterlaced.
+        {
+            Deinterlacer d;
+            AVFrame* f = makeFrame(W, H, AV_PIX_FMT_YUV420P, true, true);
+            AVFrame* work = av_frame_alloc();
+            const auto lowFields = [](int shift) {
+                return std::pair{[=](int x, int) {
+                                     for (int k = 0; k < 4; ++k) {
+                                         const int x0 = 40 + k * 64;
+                                         if (x >= x0 && x < x0 + 24) return 190;
+                                     }
+                                     return 150;
+                                 },
+                                 [=](int x, int) {
+                                     for (int k = 0; k < 4; ++k) {
+                                         const int x0 = 40 + k * 64 + shift;
+                                         if (x >= x0 && x < x0 + 24) return 190;
+                                     }
+                                     return 150;
+                                 }};
+            };
+            const auto fields = lowFields(8);
+            double before = 0.0, after = 0.0;
+            int deint = 0;
+            for (int i = 0; i < 12; ++i) {
+                fillInterlaced(f, fields.first, fields.second, true);
+                before += combScoreOf(f);
+                const AVFrame* out = d.process(f, work);
+                if (out != f) {
+                    ++deint;
+                    after += combScoreOf(out);
+                }
+            }
+            std::printf("      low-contrast comb (step 40): tile share %.3f, comb %.4f -> %.4f (%d of 12 deinterlaced)\n",
+                        deinterlace::combShare(*f), before / 12, deint > 0 ? after / deint : 0.0, deint);
+            expect("synth: low-contrast comb is seen (tile share above the gate)",
+                   deinterlace::combShare(*f) > deinterlace::kGateHigh, true);
+            expect("synth: low-contrast comb deinterlaced", deint >= 9, true);
+            expect("synth: low-contrast comb clearly reduced",
+                   deint > 0 && after / deint < before / 12 * 0.5, true);
+            Deinterlacer d2;
+            int deint2 = 0;
+            for (int i = 0; i < 12; ++i) {
+                fillInterlaced(f, fields.first, fields.first, true);
+                if (d2.process(f, work) != f) ++deint2;
+            }
+            expectInt("synth: low-contrast progressive marked never deinterlaced", deint2, 0);
+            av_frame_free(&f);
+            av_frame_free(&work);
+        }
     }
 
     // ---- real material ----------------------------------------------------------------------------------
@@ -1493,6 +1548,35 @@ int main(int argc, char** argv) {
             expect(what, rep.deinterlaced > rep.marked / 2, true);
             std::snprintf(what, sizeof(what), "file: %s comb clearly reduced", name);
             expect(what, rep.deinterlaced > 0 && rep.sumOut / rep.marked < rep.sumIn / rep.marked * 0.5, true);
+        }
+        // Low-contrast interlaced (night scenes, dim camcorder footage): the comb's luma step stays
+        // under the high sample bar, so no single sample reaches it - the check must still see the
+        // comb (the zone covers several neighbouring samples over the low bar) and deinterlace.
+        for (const char* name : {"h264_box40_s600.mp4", "h264_pan600_q25.mp4"}) {
+            const FileReport rep = runFile(file(name), 40, dump);
+            char what[128];
+            std::snprintf(what, sizeof(what), "file: %s decodes", name);
+            expect(what, rep.frames > 10, true);
+            std::snprintf(what, sizeof(what), "file: %s is marked interlaced", name);
+            expect(what, rep.marked > 10, true);
+            std::snprintf(what, sizeof(what), "file: %s is deinterlaced", name);
+            expect(what, rep.deinterlaced > rep.marked / 2, true);
+            std::snprintf(what, sizeof(what), "file: %s comb clearly reduced", name);
+            expect(what, rep.deinterlaced > 0 && rep.sumOut / rep.marked < rep.sumIn / rep.marked * 0.5, true);
+            std::snprintf(what, sizeof(what), "file: %s: the check sees the comb", name);
+            expect(what, rep.maxGate > deinterlace::kGateHigh, true);
+        }
+        // The same low contrast as a progressive picture wrongly marked, and heavy full-contrast
+        // noise wrongly marked: the low rule must not read either of them as comb lines.
+        for (const char* name : {"h264_progmark_q25.mp4", "mpeg2_noise48_marked.mpg"}) {
+            const FileReport rep = runFile(file(name), 60, dump);
+            char what[128];
+            std::snprintf(what, sizeof(what), "file: %s decodes", name);
+            expect(what, rep.frames > 10, true);
+            std::snprintf(what, sizeof(what), "file: %s is marked interlaced", name);
+            expect(what, rep.marked > 10, true);
+            std::snprintf(what, sizeof(what), "file: %s is never deinterlaced (no comb)", name);
+            expectInt(what, rep.deinterlaced, 0);
         }
         // The same slow-motion case on soft natural content (100 px/s, 2 px per field): the check
         // must see the comb (its own score above the gate's bar) and deinterlace - the comb

@@ -92,21 +92,27 @@ void interpolateBlockAdaptive(const T* row, const T* up1, const T* dn1, const T*
     }
 }
 
-// One sampled row of the comb check: every column, in 16-sample blocks; a block counts as combed when
-// its strongest sample's comb score exceeds `threshold` (sample units). Combed blocks are counted per
+// One sampled row of the comb check: every column, in 16-sample blocks; a block counts as combed
+// when its strongest sample's comb score exceeds `threshold`, or when at least `lowCount` of its
+// samples exceed `lowThreshold` (a wide comb on a low-contrast edge: no single sample reaches the
+// high bar, but the comb zone covers many neighbouring samples; diffuse noise scores independently
+// per sample and rarely puts several over the low bar in one block). Combed blocks are counted per
 // 64x64-pixel tile into `tileCombed` (tilesX * tilesY entries, zeroed by the caller).
 template <typename T>
 void combedBlocksOfRow(const T* row, const T* up1, const T* dn1, const T* up2, const T* dn2, int w, int y,
-                       int threshold, int* tileCombed, int tilesX) {
+                       int threshold, int lowThreshold, int lowCount, int* tileCombed, int tilesX) {
     for (int x0 = 0; x0 < w; x0 += 16) {
         const int bw = std::min(16, w - x0);
-        int strongest = 0;
+        int strongest = 0, low = 0;
         for (int i = 0; i < bw; ++i) {
             const int s =
                 deinterlace::combScore(row[x0 + i], up1[x0 + i], dn1[x0 + i], up2[x0 + i], dn2[x0 + i]);
             if (s > strongest) strongest = s;
+            if (s > lowThreshold) ++low;
         }
-        if (strongest > threshold) ++tileCombed[(y / 64) * tilesX + x0 / 64];
+        if (strongest > threshold || (lowCount > 0 && low >= lowCount)) {
+            ++tileCombed[(y / 64) * tilesX + x0 / 64];
+        }
     }
 }
 
@@ -117,7 +123,7 @@ void combedBlocksOfRow(const T* row, const T* up1, const T* dn1, const T* up2, c
 // tiles hold fewer and score proportionally lower.
 template <typename T>
 double planeScore(const T* src, ptrdiff_t stride, int w, int h, int keepParity, int threshold,
-                  int* tileCombed, int tilesX, int tilesY) {
+                  int lowThreshold, int lowCount, int* tileCombed, int tilesX, int tilesY) {
     const int fillParity = keepParity ^ 1;
     std::fill(tileCombed, tileCombed + static_cast<size_t>(tilesX) * tilesY, 0);
     for (int y = fillParity; y < h; y += 4) {
@@ -126,8 +132,8 @@ double planeScore(const T* src, ptrdiff_t stride, int w, int h, int keepParity, 
                           src + static_cast<ptrdiff_t>(y - 1) * stride,
                           src + static_cast<ptrdiff_t>(y + 1) * stride,
                           src + static_cast<ptrdiff_t>(y - 2) * stride,
-                          src + static_cast<ptrdiff_t>(y + 2) * stride, w, y, threshold, tileCombed,
-                          tilesX);
+                          src + static_cast<ptrdiff_t>(y + 2) * stride, w, y, threshold, lowThreshold,
+                          lowCount, tileCombed, tilesX);
     }
     double best = 0.0;
     for (int t = 0; t < tilesX * tilesY; ++t) {
@@ -242,14 +248,16 @@ struct Deinterlacer::Impl {
             tileCombed.assign(static_cast<size_t>(tilesX) * tilesY, 0);
         }
         const int threshold = deinterlace::kCombSampleScore * info.scale;
+        const int lowThreshold = deinterlace::kCombSampleScoreLow * info.scale;
+        const int lowCount = deinterlace::kCombBlockLowSamples;
         double score = 0.0;
         if (info.step == 1) {
             score = planeScore<uint8_t>(in.data[0], in.linesize[0], info.w, info.h, info.keepParity,
-                                        threshold, tileCombed.data(), tilesX, tilesY);
+                                        threshold, lowThreshold, lowCount, tileCombed.data(), tilesX, tilesY);
         } else {
             score = planeScore<uint16_t>(reinterpret_cast<const uint16_t*>(in.data[0]), in.linesize[0] / 2,
-                                         info.w, info.h, info.keepParity, threshold, tileCombed.data(),
-                                         tilesX, tilesY);
+                                         info.w, info.h, info.keepParity, threshold, lowThreshold, lowCount,
+                                         tileCombed.data(), tilesX, tilesY);
         }
         stats.lastScore = score;
         const bool active = gate.accept(static_cast<float>(score));
@@ -317,18 +325,19 @@ void Deinterlacer::absorb(const AVFrame* in) {
 
 namespace deinterlace {
 
-double combShare(const AVFrame& frame, int sampleThreshold) {
+double combShare(const AVFrame& frame, int sampleThreshold, int lowThreshold, int lowCount) {
     PicInfo info;
     if (!picInfo(frame, info)) return 0.0;
     std::vector<int> tileCombed(static_cast<size_t>(info.tilesX) * info.tilesY, 0);
     const int threshold = sampleThreshold * info.scale;
+    const int lowT = lowThreshold * info.scale;
     if (info.step == 1) {
         return planeScore<uint8_t>(frame.data[0], frame.linesize[0], info.w, info.h, info.keepParity,
-                                   threshold, tileCombed.data(), info.tilesX, info.tilesY);
+                                   threshold, lowT, lowCount, tileCombed.data(), info.tilesX, info.tilesY);
     }
     return planeScore<uint16_t>(reinterpret_cast<const uint16_t*>(frame.data[0]), frame.linesize[0] / 2,
-                                 info.w, info.h, info.keepParity, threshold, tileCombed.data(),
-                                 info.tilesX, info.tilesY);
+                                info.w, info.h, info.keepParity, threshold, lowT, lowCount,
+                                tileCombed.data(), info.tilesX, info.tilesY);
 }
 
 }  // namespace deinterlace
