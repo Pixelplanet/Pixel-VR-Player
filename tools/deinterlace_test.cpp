@@ -515,6 +515,40 @@ void engineCheck(const std::string& path, bool expectSoftwareNoHwOpen) {
     e.close();
 }
 
+// A paused jump from a still part straight onto a moving keyframe: the comb memory says "nothing to
+// do", no pictures are decoded ahead of the target to change its mind, and the one picture shown
+// stays on the screen. It must be clean.
+void pausedSeekCheck(const std::string& path) {
+    MediaEngine e;
+    if (!e.open(path, true)) {
+        expect("engine: paused seek: opens", false, true);
+        return;
+    }
+    e.setMuted(true);
+    VideoFrame f;
+    uint64_t serial = 0;
+    // The first new picture at `at` seconds, within 5 s.
+    const auto shownAt = [&](double at) {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < until) {
+            if (e.latestFrame(f) && f.serial != serial) {
+                serial = f.serial;
+                if (std::fabs(f.pts - at) < 0.03) return true;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(4));
+        }
+        return false;
+    };
+    expect("engine: paused seek: the still first picture is shown", shownAt(0.0), true);
+    e.seek(5.0);
+    const bool got = shownAt(5.0);
+    const double comb = got ? combScoreOfNv12(f) : 1.0;
+    std::printf("      engine: paused seek from still to moving: comb %.4f\n", comb);
+    expect("engine: paused seek: the picture at the target is shown", got, true);
+    expect("engine: paused seek: the picture at the target is clean", comb < 0.006, true);
+    e.close();
+}
+
 // The comb score of an RGBA picture (what the scrub preview and the thumbnail card show), on the
 // luma approximation. Same metric as combScoreOfNv12.
 double combScoreOfRgba(const std::vector<uint8_t>& rgba, int w, int h) {
@@ -704,6 +738,61 @@ void frameStepCheck(const std::string& path) {
     expect("frame step: the preview deinterlaces only what it shows", deintPreview >= 0 && deintPreview <= 3, true);
     (void)gotPrev;
     (void)same;
+}
+
+// The same jump on the step decoder's own comb memory: the live scrub (and a step) from a still
+// keyframe straight to a moving one, each the first picture of its group.
+void scrubJumpCheck(const std::string& path) {
+    AVFormatContext* fmt = nullptr;
+    if (avformat_open_input(&fmt, path.c_str(), nullptr, nullptr) < 0) return;
+    const int vIdx = avformat_find_stream_info(fmt, nullptr) < 0
+                         ? -1
+                         : av_find_best_stream(fmt, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
+    if (vIdx < 0) {
+        avformat_close_input(&fmt);
+        return;
+    }
+    const AVStream* st = fmt->streams[vIdx];
+    const AVRational timeBase = st->time_base;
+    const AVCodecID codec = st->codecpar->codec_id;
+    const int64_t start = st->start_time != AV_NOPTS_VALUE ? st->start_time : 0;
+    avformat_close_input(&fmt);
+    FrameStepWorker worker(FrameStepWorker::Source{path, vIdx, timeBase, codec, 0.0, 0.0, false});
+    const auto previewAt = [&](int seconds, VideoFrame& out) {
+        worker.request(start + av_rescale_q(seconds, AVRational{1, 1}, timeBase), 0,
+                       std::chrono::steady_clock::now() + std::chrono::seconds(20));
+        for (int i = 0; i < 500; ++i) {
+            if (worker.take(out, nullptr)) return out.width > 0;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return false;
+    };
+    VideoFrame still, moving;
+    expect("scrub jump: the still picture comes", previewAt(1, still), true);
+    const bool got = previewAt(5, moving);
+    const double comb = got ? combScoreOfNv12(moving) : 1.0;
+    std::printf("      scrub jump from still to moving: comb %.4f\n", comb);
+    expect("scrub jump: the moving picture comes", got, true);
+    expect("scrub jump: the moving picture is clean", comb < 0.02, true);
+    // A forward step from a moving keyframe: the scan starts there, two pictures, not yet the run
+    // of three that would switch on. (The preview of the still part comes first, on a worker of its own.)
+    FrameStepWorker stepper(FrameStepWorker::Source{path, vIdx, timeBase, codec, 0.0, 0.0, false});
+    const auto ask = [&](int seconds, int direction, VideoFrame& out) {
+        stepper.request(start + av_rescale_q(seconds, AVRational{1, 1}, timeBase), direction,
+                        std::chrono::steady_clock::now() + std::chrono::seconds(20));
+        for (int i = 0; i < 500; ++i) {
+            if (stepper.take(out, nullptr)) return out.width > 0;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        return false;
+    };
+    VideoFrame stepped;
+    expect("step jump: the still picture comes", ask(1, 0, still), true);
+    const bool gotStep = ask(5, 1, stepped);
+    const double stepComb = gotStep ? combScoreOfNv12(stepped) : 1.0;
+    std::printf("      step jump from still to moving: comb %.4f\n", stepComb);
+    expect("step jump: the stepped picture comes", gotStep, true);
+    expect("step jump: the stepped picture is clean", stepComb < 0.02, true);
 }
 
 // Prints the comb evidence of the first marked pictures of a file: the Deinterlacer's own score
@@ -1010,6 +1099,25 @@ int main(int argc, char** argv) {
             a.accept(0.0f);
         }
         expect("gate: alternating pictures do not flip it off", a.active(), true);
+    }
+
+    // A jump (seek): one picture with clear combs is enough to switch on; nothing else changes.
+    {
+        deinterlace::CombGate g;
+        g.accept(0.0f);
+        g.jump();
+        expect("gate: after a jump a combed picture switches on at once", g.accept(0.5f), true);
+        deinterlace::CombGate h;
+        h.accept(0.0f);
+        h.jump();
+        expect("gate: after a jump a clean picture stays off", h.accept(0.0f), false);
+        expect("gate: only the first picture after the jump counts alone", h.accept(0.5f), false);
+        deinterlace::CombGate i;
+        i.accept(0.5f);
+        i.jump();
+        expect("gate: a jump keeps an active gate on", i.accept(0.07f), true);
+        i.reset();
+        expect("gate: reset forgets a jump too", i.accept(0.0f), false);
     }
 
     // ---- the SPS parser --------------------------------------------------------------------------------
@@ -1747,6 +1855,7 @@ int main(int argc, char** argv) {
         engineCheck(file("h264_midchange.ts"), true);
         engineCheck(file("mpeg2_576i50_tff.mpg"), false);
         engineCheck(file("prog_h264.mp4"), false);
+        pausedSeekCheck(file("h264_still_then_moving.mp4"));
 
         // The other screens that show such a video: the timeline hover preview and the thumbnail card
         // (the small file is their own size, so no scaling blurs the comb lines away).
@@ -1754,6 +1863,7 @@ int main(int argc, char** argv) {
         scrubCheck(file("h264_256x144i.mp4"));
         thumbCheck(file("h264_384x216i.mp4"));
         frameStepCheck(file("h264_256x144i.mp4"));
+        scrubJumpCheck(file("h264_still_then_moving.mp4"));
     }
 #endif  // PIXELVR_HAVE_MEDIA
 

@@ -113,8 +113,13 @@ public:
         if (!initialized_) {
             initialized_ = true;
             active_ = score > kGateHigh;
+            jumped_ = false;
             lowRun_ = highRun_ = 0;
             return active_;
+        }
+        if (jumped_) {
+            jumped_ = false;
+            if (score > kGateHigh) active_ = true;
         }
         if (active_) {
             if (score < kGateLow) {
@@ -140,6 +145,14 @@ public:
     void reset() {
         initialized_ = false;
         active_ = false;
+        jumped_ = false;
+        lowRun_ = highRun_ = 0;
+    }
+    // The pictures go on from somewhere else (a seek): a next picture with clear combs switches on by
+    // itself, not only after kGateHighFrames of them - a paused seek shows that one picture alone.
+    // Anything else keeps the state it had.
+    void jump() {
+        jumped_ = true;
         lowRun_ = highRun_ = 0;
     }
     bool active() const { return active_; }
@@ -147,6 +160,7 @@ public:
 private:
     bool initialized_ = false;
     bool active_ = false;
+    bool jumped_ = false;
     int lowRun_ = 0, highRun_ = 0;
 };
 
@@ -183,6 +197,9 @@ public:
 
     // Forget the comb memory (a new stream).
     void reset();
+
+    // The next picture comes from somewhere else in the stream (a seek): CombGate::jump.
+    void jump();
 
     struct Stats {
         uint64_t seen = 0;         // pictures offered (process() and absorb())

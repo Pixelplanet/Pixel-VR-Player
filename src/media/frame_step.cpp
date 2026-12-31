@@ -427,6 +427,7 @@ struct Decoder {
             runEnd = AV_NOPTS_VALUE;
             if (avformat_seek_file(input.fmt, source.stream, INT64_MIN, bound, bound, 0) < 0) continue;
             avcodec_flush_buffers(codec);
+            deinterlacer.jump();
             lastDecoded = AV_NOPTS_VALUE;
             draining = false;
             std::deque<PicturePtr> run;  // the last ones before `from`
@@ -750,6 +751,7 @@ struct Decoder {
             if (avformat_seek_file(input.fmt, source.stream, INT64_MIN, req.anchor, req.anchor, 0) < 0 &&
                 avformat_seek_file(input.fmt, source.stream, INT64_MIN, req.anchor, INT64_MAX, 0) < 0) return {};
             avcodec_flush_buffers(codec);
+            deinterlacer.jump();
             draining = false;
             // (A damaged or undecodable leading picture, e.g. after an open-GOP keyframe: take the next one.)
             for (int tries = 0; tries < 8 && !picture.first && !interrupted(); ++tries) {

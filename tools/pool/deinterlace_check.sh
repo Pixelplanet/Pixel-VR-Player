@@ -15,6 +15,7 @@
 #   h264_1080i50_tff.h264             the same as a raw elementary stream (no extradata)
 #   h264_1080i50_10bit.mp4            1080i H.264, 10 bit
 #   h264_midchange.ts                 4 s interlaced then 4 s progressive in one stream
+#   h264_still_then_moving.mp4        interlaced: 4 s still, then moving, a keyframe every second
 #   h264_256x144i.mp4                 small interlaced file at the scrub preview's exact size
 #   h264_384x216i.mp4                 small interlaced file at the thumbnail card's exact size
 #   mpeg2_576i50_tff.mpg              DVD-style MPEG-2, top field first
@@ -150,6 +151,10 @@ gen h264_256x144i.mp4 -f lavfi -i "color=c=black:size=512x144:rate=50:duration=8
 # The same at exactly the thumbnail card's size (384x216), so the card shows it without scaling.
 gen h264_384x216i.mp4 -f lavfi -i "color=c=black:size=768x216:rate=50:duration=8,drawgrid=w=16:h=9999:t=8:c=white,crop=384:216:x='mod(t*600\,384)':y=0,tinterlace=interleave_top,format=yuv420p" \
     -c:v libx264 -preset veryfast -crf 18 -g 25 -x264-params tff=1
+# Still for 4 s, then panning stripes, a keyframe every second: a paused jump from the start to 5 s
+# lands on a moving keyframe, with no pictures before it to learn from.
+gen h264_still_then_moving.mp4 -f lavfi -i "color=c=black:size=768x216:rate=50:duration=8,drawgrid=w=16:h=9999:t=8:c=white,crop=384:216:x='if(lt(t\,4)\,0\,mod(t*600\,384))':y=0,tinterlace=interleave_top,format=yuv420p" \
+    -c:v libx264 -preset veryfast -crf 18 -g 25 -keyint_min 25 -sc_threshold 0 -x264-params tff=1
 # A change in mid-file: 4 s interlaced, then 4 s progressive, in one transport stream (the sequence
 # parameters change mid-file).
 gen _deint_a.ts -f lavfi -i "$TFF1080" -t 4 \

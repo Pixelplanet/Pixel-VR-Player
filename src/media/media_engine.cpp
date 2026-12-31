@@ -5783,6 +5783,7 @@ void MediaEngine::Impl::decodeLoop() {
             }
             PIXELVR_LOG_INFO("MediaEngine: seek %.2fs reopen=%d", seekTo, reopened);
             errorFallback.resetWindow();  // (errors before a seek belong to another stretch of the stream)
+            deinterlacer.jump();          // (a paused seek shows one picture: it decides for itself if it combs)
             drmDiag = 0;  // re-log the first frames so seek recovery is visible
             if (audioCodec != nullptr) {
                 avcodec_flush_buffers(audioCodec);

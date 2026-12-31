@@ -317,6 +317,8 @@ Deinterlacer::~Deinterlacer() { delete impl_; }
 
 void Deinterlacer::reset() { impl_->gate.reset(); }
 
+void Deinterlacer::jump() { impl_->gate.jump(); }
+
 Deinterlacer::Stats Deinterlacer::stats() const { return impl_->stats; }
 
 const AVFrame* Deinterlacer::process(const AVFrame* in, AVFrame* work) {
