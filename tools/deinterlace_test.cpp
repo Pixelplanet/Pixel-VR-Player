@@ -1076,11 +1076,16 @@ int bench(int w, int h) {
         if (y > h / 2) v = 255 - v;
         return v;
     };
-    const auto runFields = [&](const char* what, bool marked, int n, const auto& fa, const auto& fb) {
+    // `moves`: each picture is shifted against the one before, so every sample that combs has also
+    // changed (the path that does the most work).
+    const auto runFields = [&](const char* what, bool marked, int n, const auto& fa, const auto& fb,
+                               bool moves = true) {
         Deinterlacer d;
         std::vector<double> ms;
         for (int i = 0; i < n + 5; ++i) {
-            fillInterlaced(f, fa, fb, true);
+            const int shift = moves ? i * 5 : 0;
+            fillInterlaced(f, [&](int x, int y) { return fa(x + shift, y); },
+                           [&](int x, int y) { return fb(x + shift, y); }, true);
             if (!marked) f->flags &= ~AV_FRAME_FLAG_INTERLACED;
             else f->flags |= AV_FRAME_FLAG_INTERLACED | AV_FRAME_FLAG_TOP_FIELD_FIRST;
             const auto t0 = std::chrono::steady_clock::now();
@@ -1097,7 +1102,8 @@ int bench(int w, int h) {
     };
     const auto run = [&](const char* what, bool marked, int n, bool still = false) {
         // progressive content, marked: check only
-        return still ? runFields(what, marked, n, fieldA, fieldA) : runFields(what, marked, n, fieldA, fieldB);
+        return still ? runFields(what, marked, n, fieldA, fieldA, false)
+                     : runFields(what, marked, n, fieldA, fieldB);
     };
     // Fine textures, the expensive shapes for the interpolator: a 1px checker whose fields are
     // shifted by 8 (an even shift - an odd one would cancel the fields' row parity and not comb at
