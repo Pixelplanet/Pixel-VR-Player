@@ -171,19 +171,23 @@ the vault encrypted or to **decrypt it into `~/PixelVR Vault`** first. A kept va
 - **Windows:** double-click [`tools/uninstall-from-pc.bat`](../tools/uninstall-from-pc.bat) and enter your headset's IP address.
 - **macOS / Linux:** run `./tools/uninstall-from-pc.sh`.
 
+This way nothing is asked about the vault: it stays on the headset, still encrypted. To decrypt it first, uninstall on the headset.
+
 ### Delete your data too
 
 Uninstalling keeps your settings, thumbnails and vault, so you lose nothing if you install the player again.
 
 > [!WARNING]
 > `~/.config/pixelvr` holds `vault.key`. Without it the encrypted vault can never be opened again, not even with the right
-> combination. Decrypt the vault first (uninstalling offers it) or move its files out in the player.
+> combination. Decrypt the vault first (uninstalling on the headset offers it) or move its files out in the player.
 
 To erase all settings, thumbnails **and the vault** from the headset for good, run:
 
 ```bash
 rm -rf ~/.config/pixelvr ~/.cache/pixelvr ~/.pixelvr_vault
 ```
+
+If you moved the vault to the SD card, its folder `.pixelvr_vault` on the card stays. Delete it there too.
 
 ## Your data
 
@@ -197,7 +201,7 @@ Updating and uninstalling leave these alone. They are outside the application fo
 | Where you stopped watching, and the format chosen for a video | `~/.config/pixelvr/playback_state.tsv` |
 | Your music playlists | `~/Music/Playlists` |
 | Thumbnails | `~/.cache/pixelvr` |
-| The encrypted vault | `~/.pixelvr_vault`, or on the SD card if you moved it there |
+| The encrypted vault | `~/.pixelvr_vault`, or `.pixelvr_vault` on the SD card if you moved it there |
 
 ## If something goes wrong
 

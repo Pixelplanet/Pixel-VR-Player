@@ -351,8 +351,8 @@ Good to know:
 
 ## Script devices (Funscript)
 
-The **Funscript devices** plugin plays `.funscript` files that have the same name as the video. It needs the free program **Intiface
-Central** on a PC or phone in the same network.
+The **Funscript devices** plugin plays `.funscript` files that have the same name as the video. Put them next to the video or into the folder
+`~/PixelVRPlayer/Funscripts` on the headset. The plugin needs the free program **Intiface Central** on a PC or phone in the same network.
 
 1. Install the plugin and turn on **Enabled**.
 2. Start the server in Intiface Central and connect your devices there.
@@ -396,8 +396,8 @@ You have 2.5 seconds for each step. The controller rumbles a little with each bu
 - **Your own combination:** Settings > Vault > **Unlock Combination**. If you forget it, it is written down on the headset in
   `~/PixelVRPlayer/logs/session.dat`.
 - **Combo Feedback** sets how the controllers rumble while you enter it.
-- **It locks itself** when you take the headset off, or when you press **Lock Vault** in the menu. Everything it showed is wiped from
-  memory. **When Nothing Happens** also locks it after 2, 5 or 10 minutes.
+- **It locks itself** when you take the headset off. **When Nothing Happens** also locks it after 2, 5 or 10 minutes.
+- **To lock it yourself,** enter the same combination again or press **Lock Vault** in the menu. Everything it showed is wiped from memory.
 - **Encrypted:** the files are encrypted (AES-256) and have random names. Their thumbnails are encrypted too.
 - **Put files in and take them out** with **Move**, **Copy** and **Move to Vault** in the Options (**Y**). They are encrypted on the way in
   and decrypted on the way out. Matching subtitles and scripts travel with a video.
