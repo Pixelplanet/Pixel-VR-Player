@@ -37,6 +37,10 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 constexpr size_t kMaxLine = 1u << 20;          // one message
+constexpr size_t kReadBytes = 256u << 10;      // of one plugin in one update(), the rest waits for the next one
+constexpr int kReadLines = 200;                // the same, for many short lines
+constexpr auto kReadTime = std::chrono::milliseconds(2);     // the same, for lines that are slow to handle
+constexpr auto kLastLinesTime = std::chrono::seconds(1);     // for what a plugin wrote before it ended
 constexpr size_t kMaxQueued = 4u << 20;        // unread output before a plugin is restarted
 constexpr size_t kSkipTicksAbove = 256u << 10;  // a slow reader gets no periodic ticks
 constexpr auto kHelloTimeout = std::chrono::seconds(5);
@@ -591,6 +595,8 @@ void PluginHost::start(Plugin& p) {
     fcntl(p.fromFd, F_SETFL, fcntl(p.fromFd, F_GETFL) | O_NONBLOCK);
     p.inBuf.clear();
     p.outBuf.clear();
+    p.moreInput = p.cutOff = false;
+    p.exitedAt = {};
     p.helloDone = false;
     p.stopping = false;
     p.startedAt = Clock::now();
@@ -616,11 +622,20 @@ void PluginHost::stop(Plugin& p, bool hard) {
 
 void PluginHost::reap(Plugin& p) {
     if (p.pid <= 0) return;
+    siginfo_t info{};
+    if (waitid(P_PID, static_cast<id_t>(p.pid), &info, WEXITED | WNOHANG | WNOWAIT) == 0 && info.si_pid == 0) return;
+    if (p.exitedAt == Clock::time_point{}) {
+        // The plugin is gone: stop whatever it left running in its process group (pgid = its pid).
+        kill(-p.pid, SIGKILL);
+        p.exitedAt = Clock::now();
+        p.moreInput = true;  // (it may have written since readFrom())
+    }
+    // Its last lines are read first, over a few updates if there are many. Not forever: a child that left the
+    // group can still hold the pipe.
+    if (p.moreInput && !p.cutOff && Clock::now() - p.exitedAt < kLastLinesTime) return;
     int st = 0;
-    const pid_t r = waitpid(p.pid, &st, WNOHANG);
-    if (r == 0 || (r < 0 && errno == EINTR)) return;
-    // The plugin is gone: stop whatever it left running in its process group (pgid = its pid).
-    kill(-p.pid, SIGKILL);
+    while (waitpid(p.pid, &st, 0) < 0 && errno == EINTR) {
+    }
     if (p.toFd >= 0) close(p.toFd);
     if (p.fromFd >= 0) close(p.fromFd);
     p.toFd = p.fromFd = -1;
@@ -663,8 +678,14 @@ void PluginHost::send(Plugin& p, const std::string& line) {
     if (p.outBuf.size() > kMaxQueued) {
         PIXELVR_LOG_WARN("Plugin %s is not reading its input; restarting it", p.id.c_str());
         p.outBuf.clear();
-        kill(-p.pid, SIGKILL);
+        cutOff(p);
     }
+}
+
+// Kills a plugin for what it did; what it has written since is not read.
+void PluginHost::cutOff(Plugin& p) {
+    p.cutOff = true;
+    kill(-p.pid, SIGKILL);
 }
 
 void PluginHost::flush(Plugin& p) {
@@ -679,31 +700,43 @@ void PluginHost::flush(Plugin& p) {
     }
 }
 
+// A share of what the plugin wrote, so that a busy one cannot hold the frame. The rest stays in inBuf and in the
+// pipe (a full pipe makes the plugin wait) and comes in the next updates: nothing is dropped.
 void PluginHost::readFrom(Plugin& p) {
-    if (p.fromFd < 0) return;
+    if (p.fromFd < 0 || p.cutOff) return;
+    p.moreInput = true;
     char buf[65536];
-    for (;;) {
+    for (size_t got = 0; got < kReadBytes && p.inBuf.size() <= kMaxLine;) {
         const ssize_t n = read(p.fromFd, buf, sizeof(buf));
         if (n > 0) {
             p.inBuf.append(buf, static_cast<size_t>(n));
+            got += static_cast<size_t>(n);
             continue;
         }
         if (n < 0 && errno == EINTR) continue;
+        p.moreInput = false;
         break;  // EAGAIN or EOF (reap() notices the exit)
     }
+    const auto until = Clock::now() + kReadTime;
+    bool tooLong = false;
     size_t start = 0;
-    for (;;) {
+    for (int lines = 0;; ++lines) {
         const size_t nl = p.inBuf.find('\n', start);
-        if (nl == std::string::npos) break;
+        tooLong = (nl == std::string::npos ? p.inBuf.size() : nl) - start > kMaxLine;
+        if (nl == std::string::npos || tooLong) break;
+        // (One line always: a slow one must not stop the plugin for good.)
+        if (lines > 0 && (lines >= kReadLines || start >= kReadBytes || Clock::now() >= until)) {
+            p.moreInput = true;
+            break;
+        }
         if (nl > start) handleLine(p, p.inBuf.substr(start, nl - start));
+        if (p.cutOff) return;
         start = nl + 1;
-        if (p.pid <= 0) break;
     }
     p.inBuf.erase(0, start);
-    if (p.inBuf.size() > kMaxLine && p.pid > 0) {
+    if (tooLong) {
         PIXELVR_LOG_WARN("Plugin %s sent a line over 1 MiB; restarting it", p.id.c_str());
-        p.inBuf.clear();
-        kill(-p.pid, SIGKILL);
+        cutOff(p);
     }
 }
 
@@ -787,6 +820,8 @@ void PluginHost::handleLine(Plugin& p, const std::string& line) {
             reply(p, rid, false, "permission not granted");
         } else if (!open || !canSee(p, screen)) {
             reply(p, rid, false, "that media is not open");
+        } else if (type == "files.read" && p.stopping) {
+            reply(p, rid, false, "the plugin is stopping");  // (its last lines may come when the worker is gone)
         } else if (type == "files.read") {
             const std::string name = m.getString("name");
             const auto allowed = sidecarsFor(p, screen);
@@ -1060,7 +1095,7 @@ void PluginHost::update(const std::vector<PluginScreenSnapshot>& screens, const 
             PIXELVR_LOG_WARN("Plugin %s did not answer hello in time", p.id.c_str());
             p.status = "Not responding";
             p.statusLevel = "error";
-            kill(-p.pid, SIGKILL);
+            cutOff(p);
         }
         if (p.stopping && now >= p.termAt) {
             kill(-p.pid, SIGTERM);
@@ -1093,6 +1128,7 @@ void PluginHost::shutdownAll() {
         const auto now = Clock::now();
         for (Plugin& p : plugins_) {
             if (p.pid <= 0) continue;
+            readFrom(p);  // (a plugin waiting for room in its pipe does not see the shutdown message)
             flush(p);
             if (now - start > std::chrono::seconds(2) && p.termAt != Clock::time_point::max()) {
                 kill(-p.pid, SIGTERM);

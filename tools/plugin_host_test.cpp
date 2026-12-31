@@ -57,6 +57,90 @@ int findPlugin(const PluginHost& host, const std::string& id) {
     return -1;
 }
 
+// A plugin that writes far more than fits into a frame, next to one that says a little, and two with very long lines.
+void busyPlugins() {
+    char tmpl[] = "/tmp/pvrplugbusy.XXXXXX";
+    const char* tmp = mkdtemp(tmpl);
+    if (!tmp) return check(false, "a temporary folder");
+    setenv("HOME", tmp, 1);
+    const fs::path plugins = PluginHost::pluginsDir();
+    const auto add = [&](const std::string& id, const std::string& program) {
+        writeFile(plugins / id / "plugin.json", R"({"id":")" + id + R"(","name":")" + id +
+                  R"(","api":1,"exec":["python3","-u","run.py"],"permissions":["playback","control"]})");
+        writeFile(plugins / id / "run.py", "import json, sys, time\n"
+                  "def send(o): sys.stdout.write(json.dumps(o) + '\\n')\n"
+                  "send({'type': 'hello', 'api': 1})\n" + program);
+    };
+    constexpr int kControls = 3000;
+    // Ends right after its last line: nothing of what it wrote may be lost.
+    add("test.busy", "for line in sys.stdin:\n"
+                     "    m = json.loads(line)\n"
+                     "    if m['type'] != 'media.open': continue\n"
+                     "    out = []\n"
+                     "    for i in range(" + std::to_string(kControls) + "):\n"
+                     "        out += ['{\"type\":\"status\",\"text\":\"%s\"}\\n' % ('x' * 200)] * 10\n"
+                     "        out.append(json.dumps({'type': 'control', 'id': i, 'screen': 0, 'media': m['media'],"
+                     " 'do': 'seek', 'position': i}) + '\\n')\n"
+                     "    sys.stdout.write(''.join(out))\n"
+                     "    sys.stdout.flush()\n"
+                     "    sys.exit(0)\n");
+    add("test.calm", "for i in range(100000):\n"
+                     "    send({'type': 'status', 'text': 'calm %d' % i})\n"
+                     "    time.sleep(0.02)\n");
+    add("test.fits", "send({'type': 'status', 'text': 'C' * 1000000})\ntime.sleep(60)\n");
+    add("test.long", "send({'type': 'status', 'text': 'B' * 1500000})\nsend({'type': 'status', 'text': 'after'})\ntime.sleep(60)\n");
+    writeFile(fs::path(tmp) / ".config/pixelvr/plugins.json",
+              R"({"plugins":{"test.busy":{"enabled":true},"test.calm":{"enabled":true},)"
+              R"("test.fits":{"enabled":true},"test.long":{"enabled":true}}})");
+    PluginHost host;
+    host.init();
+    std::vector<PluginScreenSnapshot> screens(1);
+    screens[0].kind = PluginScreenSnapshot::Kind::Video;
+    screens[0].path = "/tmp/x/Clip.mp4";
+    screens[0].fileName = "Clip.mp4";
+    screens[0].source = "local";
+    screens[0].duration = 1e6;
+    PluginAppSnapshot app;
+    const int busy = findPlugin(host, "test.busy"), calm = findPlugin(host, "test.calm");
+    const int fits = findPlugin(host, "test.fits"), lng = findPlugin(host, "test.long");
+    if (busy < 0 || calm < 0 || fits < 0 || lng < 0) return check(false, "the busy test's plugins");
+    int next = 0, calmSeen = 0, most = 0;
+    bool inOrder = true, longRead = false, longStopped = false, fitted = false;
+    double longest = 0.0;
+    std::string calmLast;
+    const auto from = std::chrono::steady_clock::now();
+    const auto since = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - from).count(); };
+    while (since() < 60.0 && (next < kControls || !fitted || !longStopped)) {
+        const double t = since();
+        host.update(screens, app);
+        longest = std::max(longest, since() - t);
+        PluginHost::ControlCommand c;
+        const int before = next;
+        while (next < kControls && host.takeControl(c)) inOrder = inOrder && c.position == next++;
+        most = std::max(most, next - before);
+        const std::string& s = host.plugins()[calm].status;
+        if (next > 0 && next < kControls && s != calmLast) {
+            calmLast = s;
+            ++calmSeen;
+        }
+        const std::string& l = host.plugins()[lng].status;
+        longRead = longRead || l == "after" || l[0] == 'B';
+        longStopped = longStopped || host.plugins()[lng].crashes > 0;
+        fitted = fitted || host.plugins()[fits].status == std::string(120, 'C');
+        std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    }
+    check(next == kControls && inOrder, "every line of a busy plugin arrives, in order, also when it ends at once (" +
+                                            std::to_string(next) + " of " + std::to_string(kControls) + ")");
+    check(most <= 20 && longest < 0.05,  // (one control in 11 lines)
+          "a busy plugin does not hold the frame: at most " + std::to_string(most * 11) + " lines and " +
+              std::to_string(static_cast<int>(longest * 1000.0)) + " ms at once");
+    check(calmSeen >= 10, "the plugin next to it is still heard (" + std::to_string(calmSeen) + " times)");
+    check(fitted, "a line just under 1 MiB is read");
+    check(longStopped && !longRead, "a longer one is not, also when it is complete: the plugin is restarted");
+    host.shutdownAll();
+    fs::remove_all(tmp);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -65,6 +149,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     const fs::path exampleSrc = fs::absolute(argv[1]);
+    busyPlugins();
     char tmpl[] = "/tmp/pvrplugtest.XXXXXX";
     const char* tmp = mkdtemp(tmpl);
     if (!tmp) return 2;
@@ -309,7 +394,8 @@ int main(int argc, char** argv) {
 
     host.shutdownAll();
     check(!fs::exists(plugins / "test.deaf"), "a removal the player's end cut short is finished");
-    check(host.plugins()[ex].pid <= 0 && host.plugins()[silent].pid <= 0, "all plugins stopped on shutdown");
+    check(std::all_of(host.plugins().begin(), host.plugins().end(), [](const PluginHost::Plugin& p) { return p.pid <= 0; }),
+          "all plugins stopped on shutdown");
 
     const std::string log = readFile(fs::path(tmp) / ".local/share/pixelvr/plugin-data/org.pixelvr.example/events.log");
     check(countOf(log, "\"type\":\"hello\"") == 2, "hello once per start (first start + after the update)");

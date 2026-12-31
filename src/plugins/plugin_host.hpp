@@ -84,6 +84,9 @@ public:
         int toFd = -1;
         int fromFd = -1;
         std::string inBuf, outBuf;
+        bool moreInput = false;    // more of its lines wait for the next update()
+        bool cutOff = false;       // killed for what it did: nothing more is read from it
+        std::chrono::steady_clock::time_point exitedAt{};  // its process is gone (its last lines are still read)
         bool helloDone = false;
         bool stopping = false;
         int crashes = 0;
@@ -205,6 +208,7 @@ private:
     void stop(Plugin& p, bool kill);
     void reap(Plugin& p);
     void readFrom(Plugin& p);
+    void cutOff(Plugin& p);
     void handleLine(Plugin& p, const std::string& line);
     void send(Plugin& p, const std::string& line);
     void flush(Plugin& p);
