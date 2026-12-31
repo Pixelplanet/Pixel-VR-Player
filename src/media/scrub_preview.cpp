@@ -1,5 +1,6 @@
 #include "media/scrub_preview.hpp"
 
+#include "media/deinterlace.hpp"
 #include "media/hdr_tags.hpp"
 #include "media/media_engine.hpp"
 #include "media/vault_avio.hpp"
@@ -91,6 +92,21 @@ struct Decoder {
             av_packet_unref(pkt);
         }
         if (!got || frame->width <= 0 || frame->height <= 0) return false;
+
+        // Interlaced pictures are deinterlaced on the CPU (src/media/deinterlace.hpp), so the preview
+        // shows the clean picture. One picture: the work frame's buffers move into `frame`.
+        {
+            AVFrame* deintWork = av_frame_alloc();
+            if (deintWork != nullptr) {
+                Deinterlacer deinterlacer;
+                const AVFrame* use = deinterlacer.process(frame, deintWork);
+                if (use != frame) {
+                    av_frame_unref(frame);
+                    av_frame_move_ref(frame, deintWork);
+                }
+                av_frame_free(&deintWork);
+            }
+        }
 
         int srcW = frame->width;
         int srcH = frame->height;

@@ -1,4 +1,5 @@
 #include "ui/thumbnail_cache.hpp"
+#include "media/deinterlace.hpp"
 #include "media/picture_decoder.hpp"
 #include "media/vault_avio.hpp"
 #include "app/vault_crypto.hpp"
@@ -1073,6 +1074,21 @@ bool ThumbnailCache::extractThumbnailAndMeta(const std::string& videoPath,
         av_seek_frame(fmt, -1, 0, AVSEEK_FLAG_BACKWARD);
         avcodec_flush_buffers(ctx);
         decodeAttempt();
+    }
+
+    // Interlaced pictures are deinterlaced on the CPU (src/media/deinterlace.hpp), so the card shows
+    // the clean picture. One picture: the work frame's buffers move into `frame`.
+    if (gotFrame) {
+        AVFrame* deintWork = av_frame_alloc();
+        if (deintWork != nullptr) {
+            Deinterlacer deinterlacer;
+            const AVFrame* use = deinterlacer.process(frame, deintWork);
+            if (use != frame) {
+                av_frame_unref(frame);
+                av_frame_move_ref(frame, deintWork);
+            }
+            av_frame_free(&deintWork);
+        }
     }
 
     // The layout decides the crop the way the player decides how to show the video: the file's own

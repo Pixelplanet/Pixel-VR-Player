@@ -7,7 +7,9 @@
 #include "media/folder_scan.hpp"
 #include "media/dmabuf_copy.hpp"
 #include "media/frame_step.hpp"
+#include "media/deinterlace.hpp"
 #include "media/hdr_tags.hpp"
+#include "media/h264_sps.hpp"
 #include "media/keyframe_feed.hpp"
 #include "media/lyrics.hpp"
 #include "media/read_ahead.hpp"
@@ -1330,6 +1332,45 @@ inline int scanPacket(const uint8_t* d, size_t n, int lenSize, bool hevc, bool& 
 
 }  // namespace fpsei
 
+// ---- Interlaced H.264 behind the decoder choice (decoder_policy.hpp section 8) ---------------------
+// The sequence parameters say whether the stream is interlaced (frame_mbs_only_flag = 0). They are
+// read here, before any decoder is opened: from the extradata (MP4 / MKV carry the SPS in avcC),
+// else from the first packets (MPEG-TS: Annex B), then back to the start - never by opening and
+// closing a hardware decoder to find out.
+namespace h264scan {
+
+// The first readable SPS of the first packets, then back to the start (by decoding time: a transport
+// stream is searched by it, and it lies before the first picture's time when there are B-frames).
+// Seekable sources only. False when none came up.
+bool inFirstPackets(AVFormatContext* fmt, int videoStream, int lenSize, h264sps::SpsInfo& out) {
+    AVStream* stream = fmt->streams[videoStream];
+    if (fmt->pb == nullptr || (fmt->pb->seekable & AVIO_SEEKABLE_NORMAL) == 0) return false;
+    AVPacket* pk = av_packet_alloc();
+    if (pk == nullptr) return false;
+    bool found = false;
+    int videoPackets = 0;
+    int64_t firstDts = AV_NOPTS_VALUE;
+    for (int k = 0; k < 120 && videoPackets < 12 && !found; ++k) {
+        if (av_read_frame(fmt, pk) < 0) break;
+        if (pk->stream_index == videoStream) {
+            ++videoPackets;
+            if (pk->dts != AV_NOPTS_VALUE && (firstDts == AV_NOPTS_VALUE || pk->dts < firstDts)) firstDts = pk->dts;
+            h264sps::forEachNalUnit(lenSize, pk->data, static_cast<size_t>(pk->size),
+                                    [&](const uint8_t* nal, size_t n) {
+                                        if (!found && (nal[0] & 0x1f) == 7) found = h264sps::parseSps(nal, n, out);
+                                    });
+        }
+        av_packet_unref(pk);
+    }
+    av_packet_free(&pk);
+    int64_t back = stream->start_time != AV_NOPTS_VALUE ? stream->start_time : 0;
+    if (firstDts != AV_NOPTS_VALUE) back = std::min(back, firstDts);
+    av_seek_frame(fmt, videoStream, back, AVSEEK_FLAG_BACKWARD);
+    return found;
+}
+
+}  // namespace h264scan
+
 struct MediaEngine::Impl {
     AVFormatContext* format = nullptr;
     AVCodecContext* codec = nullptr;
@@ -1388,6 +1429,12 @@ struct MediaEngine::Impl {
     long long softwareUpTo = 0;       // setSoftwareDecodeUpTo: software for a video of at most this many pixels
     double frameSeqFps = 0.0;         // the file's frame rate (both views)
     double frameSeqStart = 0.0;       // stream start: frame parity is counted from here
+    // Interlaced H.264 (decoder_policy.hpp section 8): the sequence parameters said so at open
+    // (frame_mbs_only_flag = 0), with their coded size; the decoder choice reads it before any
+    // decoder is opened.
+    bool h264Interlaced = false;
+    int h264CodedWidth = 0;
+    int h264CodedHeight = 0;
     // HDR to SDR (docs/HDR_TO_SDR.md section 6): the stream's tags at open (the SEI scan may
     // correct the transfer), the peak fixed at open or at the first software frame, and Dolby
     // Vision without a base layer (not converted, whatever the other tags say).
@@ -2861,10 +2908,13 @@ bool MediaEngine::Impl::readSubtitleFormat(AVFormatContext* fmt, const std::stri
 void MediaEngine::Impl::decodeLoop() {
     AVPacket* packet = av_packet_alloc();
     AVFrame* frame = av_frame_alloc();
-    if (packet == nullptr || frame == nullptr) {
+    AVFrame* deintWork = av_frame_alloc();  // the CPU deinterlacer's output picture (reused)
+    Deinterlacer deinterlacer;              // (decode thread only)
+    if (packet == nullptr || frame == nullptr || deintWork == nullptr) {
         PIXELVR_LOG_ERROR("MediaEngine: failed to allocate FFmpeg frame/packet");
         av_packet_free(&packet);
         av_frame_free(&frame);
+        av_frame_free(&deintWork);
         return;
     }
 
@@ -2959,20 +3009,20 @@ void MediaEngine::Impl::decodeLoop() {
     }
 
     bool colourLogged = false;
-    auto process_video = [&]() {
+    auto process_video = [&](const AVFrame* pic) {
         decodedCount.fetch_add(1, std::memory_order_relaxed);
-        const int w = frame->width;
-        const int h = frame->height;
-        const auto srcFmt = static_cast<AVPixelFormat>(frame->format);
+        const int w = pic->width;
+        const int h = pic->height;
+        const auto srcFmt = static_cast<AVPixelFormat>(pic->format);
 
         if (!colourLogged) {
             colourLogged = true;
-            const bool csTagged = resolvedColorspace >= 0 || (frame->colorspace != AVCOL_SPC_UNSPECIFIED &&
-                                                              frame->colorspace != AVCOL_SPC_RESERVED);
-            const bool rangeTagged = resolvedFullRange >= 0 || frame->color_range != AVCOL_RANGE_UNSPECIFIED;
+            const bool csTagged = resolvedColorspace >= 0 || (pic->colorspace != AVCOL_SPC_UNSPECIFIED &&
+                                                              pic->colorspace != AVCOL_SPC_RESERVED);
+            const bool rangeTagged = resolvedFullRange >= 0 || pic->color_range != AVCOL_RANGE_UNSPECIFIED;
             if (resolvedColorspace < 0) {
-                if (frame->colorspace != AVCOL_SPC_UNSPECIFIED && frame->colorspace != AVCOL_SPC_RESERVED) {
-                    resolvedColorspace = static_cast<int>(frame->colorspace);
+                if (pic->colorspace != AVCOL_SPC_UNSPECIFIED && pic->colorspace != AVCOL_SPC_RESERVED) {
+                    resolvedColorspace = static_cast<int>(pic->colorspace);
                 } else {
                     // Untagged: an HDR (PQ / HLG) picture is BT.2020 whatever its size (design
                     // section 6); anything else keeps today's guess (10-bit UHD: BT.2020; 8-bit
@@ -2980,16 +3030,16 @@ void MediaEngine::Impl::decodeLoop() {
                     const AVPixFmtDescriptor* d = av_pix_fmt_desc_get(
                         static_cast<AVPixelFormat>(vStream && vStream->codecpar ? vStream->codecpar->format : -1));
                     const bool tenBit = d != nullptr && d->comp[0].depth > 8;
-                    const int guess = (tenBit && (frame->width >= 3840 || frame->height >= 2160))
+                    const int guess = (tenBit && (pic->width >= 3840 || pic->height >= 2160))
                         ? static_cast<int>(AVCOL_SPC_BT2020_NCL)
                         : static_cast<int>(AVCOL_SPC_BT709);
-                    resolvedColorspace = hdrMatrixColorspace(*frame, vStream ? vStream->codecpar : nullptr,
+                    resolvedColorspace = hdrMatrixColorspace(*pic, vStream ? vStream->codecpar : nullptr,
                                                               streamHdr, guess);
                 }
             }
             if (resolvedFullRange < 0) {
-                if (frame->color_range != AVCOL_RANGE_UNSPECIFIED) {
-                    resolvedFullRange = (frame->color_range == AVCOL_RANGE_JPEG) ? 1 : 0;
+                if (pic->color_range != AVCOL_RANGE_UNSPECIFIED) {
+                    resolvedFullRange = (pic->color_range == AVCOL_RANGE_JPEG) ? 1 : 0;
                 } else {
                     resolvedFullRange = 0;
                 }
@@ -3000,31 +3050,37 @@ void MediaEngine::Impl::decodeLoop() {
                              av_color_space_name(static_cast<AVColorSpace>(resolvedColorspace)),
                              csTagged ? "tagged" : "untagged, assumed",
                              resolvedFullRange == 1 ? "full" : "limited", rangeTagged ? "tagged" : "untagged, assumed",
-                             av_color_transfer_name(cp ? cp->color_trc : frame->color_trc),
-                             av_color_primaries_name(cp ? cp->color_primaries : frame->color_primaries));
+                             av_color_transfer_name(cp ? cp->color_trc : pic->color_trc),
+                             av_color_primaries_name(cp ? cp->color_primaries : pic->color_primaries));
         }
 
-        const int colorspace = (frame->colorspace != AVCOL_SPC_UNSPECIFIED &&
-                                frame->colorspace != AVCOL_SPC_RESERVED)
-            ? static_cast<int>(frame->colorspace)
+        const int colorspace = (pic->colorspace != AVCOL_SPC_UNSPECIFIED &&
+                                pic->colorspace != AVCOL_SPC_RESERVED)
+            ? static_cast<int>(pic->colorspace)
             : resolvedColorspace;
-        const bool fullRange = (frame->color_range != AVCOL_RANGE_UNSPECIFIED)
-            ? (frame->color_range == AVCOL_RANGE_JPEG)
+        const bool fullRange = (pic->color_range != AVCOL_RANGE_UNSPECIFIED)
+            ? (pic->color_range == AVCOL_RANGE_JPEG)
             : (resolvedFullRange == 1);
 
-        const int64_t ts = videoTimestamp(*frame);
+        const int64_t ts = videoTimestamp(*pic);
         const double pts = (ts == AV_NOPTS_VALUE) ? 0.0 : ts * av_q2d(timeBase);
         const long long pairIndex = frameSeq ? frameSequentialIndex(pts, frameSeqStart, frameSeqFps) : -10;
 
         // Ordinary seeks keep their existing discard cap. A resume after a step uses the
         // stepped frame's exact timestamp and runs through the whole preroll if needed.
+        // A discarded picture is never shown: it only feeds the comb memory (the check, without the
+        // deinterlacing work), so the first shown picture after the seek is already decided.
         if (resume.anchor != AV_NOPTS_VALUE) {
             if (resume.missed || ts == AV_NOPTS_VALUE || ts < resume.anchor ||
-                frame->decode_error_flags || (frame->flags & AV_FRAME_FLAG_CORRUPT)) return;
+                pic->decode_error_flags || (pic->flags & AV_FRAME_FLAG_CORRUPT)) {
+                if (!stepPacking) deinterlacer.absorb(pic);
+                return;
+            }
             const bool secondEye = frameSeq && fsIdx != -10 && fsFirst.ptsTicks == resume.anchor &&
                                    pairIndex == fsIdx + 1;
             if (ts > resume.anchor && !secondEye) {
                 resume.missed = true;
+                if (!stepPacking) deinterlacer.absorb(pic);
                 return;
             }
         } else if (videoDiscardUntil >= 0.0) {
@@ -3032,6 +3088,7 @@ void MediaEngine::Impl::decodeLoop() {
             if (early && discardCount < kMaxDiscardFrames &&
                 std::chrono::duration<double>(clock::now() - lastSeekWall).count() < kMaxDiscardSec) {
                 ++discardCount;
+                if (!stepPacking) deinterlacer.absorb(pic);
                 return;
             }
             PIXELVR_LOG_INFO("MediaEngine: seek target %.3f, first frame %.3f after %d dropped%s",
@@ -3039,33 +3096,47 @@ void MediaEngine::Impl::decodeLoop() {
             videoDiscardUntil = -1.0;
         }
 
+        // Interlaced pictures on the software path are deinterlaced on the CPU
+        // (src/media/deinterlace.hpp); hardware (dma-buf) pictures are returned unchanged. Only past
+        // the discards above: a preroll picture is never shown, so it must not pay the deinterlacing
+        // (a seek used to pay it for every dropped picture). Step scans pack their pictures as they
+        // come (stepPacking) and keep today's path; the timestamps, tags and geometry process_video
+        // reads below are the work picture's too (av_frame_copy_props copies them).
+        if (!stepPacking) {
+            const AVFrame* show = deinterlacer.process(pic, deintWork);
+            if (show != pic && deinterlacer.stats().deinterlaced == 1) {
+                PIXELVR_LOG_INFO("MediaEngine: interlaced pictures: deinterlacing on the CPU");
+            }
+            pic = show;
+        }
+
         const bool isDrm =
-            srcFmt == AV_PIX_FMT_DRM_PRIME && frame->data[0] != nullptr;
+            srcFmt == AV_PIX_FMT_DRM_PRIME && pic->data[0] != nullptr;
         // HDR tags (docs/HDR_TO_SDR.md section 6): per frame, so a mid-file change of transfer or
         // primaries reaches the renderer; the peak stays the one fixed at open. The first software
         // frame may still give the peak (its side data), which the hardware decoder does not deliver.
         if (!isDrm && !hdrPeakFixed) {
             hdrPeakFixed = true;
             if (streamHdr.peak == 0) {
-                streamHdr.peak = hdrFramePeak(*frame);
+                streamHdr.peak = hdrFramePeak(*pic);
                 if (streamHdr.peak > 0) hdrPeakSource = 3;
             }
         }
-        HdrInfo hdr = hdrFrameTags(*frame, vStream ? vStream->codecpar : nullptr, streamHdr, isDrm);
+        HdrInfo hdr = hdrFrameTags(*pic, vStream ? vStream->codecpar : nullptr, streamHdr, isDrm);
         if (dvNoBase) hdr = HdrInfo{};  // Dolby Vision without a base layer: never converted
         DrmVideoFrame drm;
         VideoFrame cpu;
 
         if (isDrm) {
             const auto* desc =
-                reinterpret_cast<const AVDRMFrameDescriptor*>(frame->data[0]);
+                reinterpret_cast<const AVDRMFrameDescriptor*>(pic->data[0]);
             const AVDRMLayerDescriptor& layer = desc->layers[0];
             drm.fd = ::dup(desc->objects[0].fd);
             if (drm.fd < 0) {
                 return;  // could not keep the dma-buf alive across the handoff
             }
-            drm.width = frame->width;
-            drm.height = frame->height;
+            drm.width = pic->width;
+            drm.height = pic->height;
             drm.fourcc = layer.format;
             drm.modifier = desc->objects[0].format_modifier;
             drm.size = static_cast<int64_t>(desc->objects[0].size);
@@ -3073,10 +3144,10 @@ void MediaEngine::Impl::decodeLoop() {
             drm.offset[1] = static_cast<int>(layer.planes[1].offset);
             drm.pitch[0] = static_cast<int>(layer.planes[0].pitch);
             drm.pitch[1] = static_cast<int>(layer.planes[1].pitch);
-            drm.crop[0] = frame->crop_left;
-            drm.crop[1] = frame->crop_top;
-            drm.crop[2] = frame->crop_right;
-            drm.crop[3] = frame->crop_bottom;
+            drm.crop[0] = pic->crop_left;
+            drm.crop[1] = pic->crop_top;
+            drm.crop[2] = pic->crop_right;
+            drm.crop[3] = pic->crop_bottom;
             drm.colorspace = colorspace;
             drm.fullRange = fullRange;
             drm.hdr = hdr;
@@ -3085,7 +3156,7 @@ void MediaEngine::Impl::decodeLoop() {
             // Keep the decoder's frame referenced until the GPU is done with
             // this dma-buf; otherwise the V4L2 buffer is re-queued and the
             // decoder overwrites it mid-import (stale handle / GPU fault).
-            if (AVFrame* hold = av_frame_clone(frame)) {
+            if (AVFrame* hold = av_frame_clone(pic)) {
                 drm.keepAlive = std::shared_ptr<void>(hold, [](void* p) {
                     AVFrame* f = static_cast<AVFrame*>(p);
                     av_frame_free(&f);
@@ -3106,7 +3177,7 @@ void MediaEngine::Impl::decodeLoop() {
                     drm.pitch[0], drm.offset[1], drm.pitch[1]);
             }
         } else {
-            if (!copyVideoToNv12(*frame, sws, uvPad, cpu)) {
+            if (!copyVideoToNv12(*pic, sws, uvPad, cpu)) {
                 PIXELVR_LOG_ERROR("MediaEngine: NV12 conversion failed");
                 return;
             }
@@ -3413,7 +3484,7 @@ void MediaEngine::Impl::decodeLoop() {
             if (video) {
                 progressReset();  // (frames dropped after a seek count: the decoder works)
                 startGuard.picture();
-                process_video();
+                process_video(frame);  // (the deinterlacer runs inside, past the seek discards)
                 lastVideoOut = clock::now();  // (process_video may have waited for a queue slot)
             }
 #ifdef PIXELVR_HAVE_PULSE
@@ -3996,7 +4067,7 @@ void MediaEngine::Impl::decodeLoop() {
                     videoDiscardUntil = -1.0;
                     hwPreviewPushing = true;
                     hwPreviewPushId = req.id;  // (pushDrm / pushFrame drop it if the screen gave up on it)
-                    process_video();  // (packs it as playback does: dma-buf or NV12 copy, queued for the screen)
+                    process_video(frame);  // (packs it as playback does: dma-buf or NV12 copy, queued for the screen)
                     hwPreviewPushing = false;
                     std::lock_guard<std::mutex> lock(mutex);
                     shown = serial != before;
@@ -4325,7 +4396,7 @@ void MediaEngine::Impl::decodeLoop() {
         stepPackedDrmOk = stepPackedCpuOk = false;
         stepPacking = true;
         videoDiscardUntil = -1.0;
-        process_video();
+        process_video(frame);
         stepPacking = false;
         auto pic = std::make_shared<StepPic>();
         if (stepPackedDrmOk) {
@@ -5712,6 +5783,7 @@ void MediaEngine::Impl::decodeLoop() {
             }
             PIXELVR_LOG_INFO("MediaEngine: seek %.2fs reopen=%d", seekTo, reopened);
             errorFallback.resetWindow();  // (errors before a seek belong to another stretch of the stream)
+            deinterlacer.jump();          // (a paused seek shows one picture: it decides for itself if it combs)
             drmDiag = 0;  // re-log the first frames so seek recovery is visible
             if (audioCodec != nullptr) {
                 avcodec_flush_buffers(audioCodec);
@@ -6062,6 +6134,7 @@ void MediaEngine::Impl::decodeLoop() {
     av_packet_free(&feedPacket);
     av_packet_free(&packet);
     av_frame_free(&frame);
+    av_frame_free(&deintWork);
 }
 
 void MediaEngine::Impl::audioThreadLoop() {
@@ -6984,6 +7057,29 @@ bool MediaEngine::open(const std::string& path, bool startPaused) {
         }
         const AVCodecID codecId = stream->codecpar->codec_id;
 
+        // Interlaced H.264 goes to the software decoder up to 1920x1088 (decoder_policy.hpp section 8):
+        // read the sequence parameters now, before any decoder is opened.
+        if (codecId == AV_CODEC_ID_H264) {
+            h264sps::SpsInfo sps;
+            bool found = h264sps::firstSpsInExtradata(stream->codecpar->extradata,
+                                                      static_cast<size_t>(stream->codecpar->extradata_size), sps);
+            if (!found) {
+                const int lenSize = keyframe_feed::nalLengthSize(keyframe_feed::Codec::H264,
+                                                                 stream->codecpar->extradata,
+                                                                 static_cast<size_t>(stream->codecpar->extradata_size));
+                if (lenSize >= 0) found = h264scan::inFirstPackets(impl_->format, impl_->videoStream, lenSize, sps);
+            }
+            if (found) {
+                impl_->h264Interlaced = sps.interlace == h264sps::Interlace::Interlaced;
+                impl_->h264CodedWidth = sps.codedWidth;
+                impl_->h264CodedHeight = sps.codedHeight;
+                if (impl_->h264Interlaced) {
+                    PIXELVR_LOG_INFO("MediaEngine: H.264 sequence parameters: interlaced (%s), coded %dx%d",
+                                     sps.mbAdaptiveFrameField ? "MBAFF" : "PAFF", sps.codedWidth, sps.codedHeight);
+                }
+            }
+        }
+
         // The Iris V4L2-M2M hardware decoder takes H.264, HEVC, VP9 and AV1 in 4:2:0, 96..8192 pixels
         // each way. 8-bit goes to it for every codec; 10-bit (HEVC Main10, AV1 Main) only through the
         // zero-copy path (drm_prime: the dmabuf patch exports Q10C as P010 + UBWC, which the CPU copy
@@ -7027,6 +7123,12 @@ bool MediaEngine::open(const std::string& path, bool startPaused) {
         // PIXELVR_VP9_SW=1 / PIXELVR_VP9_HW=1 force it either way (decoder_policy.hpp).
         const decoder_policy::Vp9Switch vp9Switch = decoder_policy::vp9SwitchFromEnv();
         const bool vp9Software = codecId == AV_CODEC_ID_VP9 && decoder_policy::vp9InSoftware(par->width, par->height, vp9Switch);
+        // Interlaced H.264 up to 1920x1088 in software (decoder_policy.hpp section 8): the sequence
+        // parameters said so at open; the size is the stream's, else the coded size they gave.
+        const int h264W = par->width > 0 ? par->width : impl_->h264CodedWidth;
+        const int h264H = par->height > 0 ? par->height : impl_->h264CodedHeight;
+        const bool h264InterlacedSw = codecId == AV_CODEC_ID_H264 &&
+                                      decoder_policy::h264InterlacedInSoftware(impl_->h264Interlaced, h264W, h264H);
         const bool hwBanned = hwDec != nullptr && hwBanList().banned(path);
         const char* notHw = hwDec == nullptr                                  ? nullptr
                             : softwareBySize                                  ? "a slideshow clip"
@@ -7034,6 +7136,7 @@ bool MediaEngine::open(const std::string& path, bool startPaused) {
                             : vp9Software                                     ? (vp9Switch == decoder_policy::Vp9Switch::ForceSoftware
                                                                                      ? "VP9 in software (PIXELVR_VP9_SW)"
                                                                                      : "VP9 up to 1080p is decoded in software")
+                            : h264InterlacedSw                                ? "interlaced: the hardware decoder is not made for it"
                             : !yuv420                                         ? "not 4:2:0"
                             : !profileOk                                      ? "profile"
                             : depth > 10                                      ? "more than 10 bits"

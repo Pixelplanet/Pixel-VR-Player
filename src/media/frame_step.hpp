@@ -57,6 +57,7 @@ public:
     struct Stats {
         int hits = 0, scans = 0, refills = 0, stock = 0, stockPeak = 0;
         int64_t stockPeakBytes = 0;
+        int deinterlaced = 0;  // pictures actually deinterlaced: the shown ones, not the decoded-ahead ones
     };
     Stats stats() const;
 

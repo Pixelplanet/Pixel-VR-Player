@@ -249,6 +249,7 @@ if(PIXELVR_ENABLE_MEDIA)
         libavcodec libavformat libavutil libswscale libswresample)
     target_sources(pixelvr_core PRIVATE src/media/media_engine.cpp src/media/scrub_preview.cpp
                                         src/media/frame_step.cpp src/media/dmabuf_copy.cpp
+                                        src/media/deinterlace.cpp
                                         src/media/hdr_tags.cpp
                                         src/media/cover_art.cpp src/media/stereo_detect.cpp src/media/letterbox.cpp
                                         src/media/subtitle_sources.cpp
@@ -259,6 +260,9 @@ if(PIXELVR_ENABLE_MEDIA)
                                         src/app/music_playlists.cpp)
     target_link_libraries(pixelvr_core PUBLIC PkgConfig::FFMPEG)
     target_compile_definitions(pixelvr_core PUBLIC PIXELVR_HAVE_MEDIA=1)
+    # The deinterlacer's row loops must be vectorised to keep up with 1080i; the release build's -O2
+    # (RelWithDebInfo) leaves most of them one sample at a time.
+    set_source_files_properties(src/media/deinterlace.cpp PROPERTIES COMPILE_OPTIONS "$<$<NOT:$<CONFIG:Debug>>:-O3>")
 
     # Audio output via the PulseAudio simple API (PipeWire provides this on
     # SteamOS). Optional: video-only playback if unavailable.
@@ -480,6 +484,8 @@ if(PIXELVR_BUILD_TOOLS)
     target_link_libraries(power_monitor_test PRIVATE pixelvr_core)
     add_executable(decoder_policy_test tools/decoder_policy_test.cpp)
     target_link_libraries(decoder_policy_test PRIVATE pixelvr_core)
+    add_executable(deinterlace_test tools/deinterlace_test.cpp)
+    target_link_libraries(deinterlace_test PRIVATE pixelvr_core)
     # The network read-ahead (window, skips, side window, errors) against a made-up file.
     add_executable(read_ahead_test tools/read_ahead_test.cpp)
     target_link_libraries(read_ahead_test PRIVATE pixelvr_core)
@@ -496,6 +502,9 @@ if(PIXELVR_BUILD_TOOLS)
         target_link_libraries(frame_step_test PRIVATE pixelvr_core)
         add_executable(pause_clock_test tools/pause_clock_test.cpp)
         target_link_libraries(pause_clock_test PRIVATE pixelvr_core)
+        # The deinterlacer's row loops against the plain version, bit for bit.
+        add_executable(deinterlace_exact_test tools/deinterlace_exact_test.cpp)
+        target_link_libraries(deinterlace_exact_test PRIVATE pixelvr_core)
         if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8)
             # LD_PRELOAD: a hardware video decoder without a headset, with faults to order
             # (tools/fake_v4l2_test.sh).

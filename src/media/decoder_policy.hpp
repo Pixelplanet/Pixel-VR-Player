@@ -491,4 +491,24 @@ private:
     int useless_ = 0;
 };
 
+// ---- 8. Interlaced H.264 goes to the software decoder -----------------------------------------------
+//
+// The V4L2 / Iris hardware decoder is not made for interlaced pictures: 1080i from TV or AVCHD
+// camcorders shows comb lines on movement on it (and can flag decode errors). The stream's sequence
+// parameters say whether it is interlaced (frame_mbs_only_flag = 0, read from the stream before any
+// decoder is opened: src/media/h264_sps.hpp, MediaEngine::open), and up to 1920x1088 software keeps
+// up: softwareKeepsUp() counts FFmpeg's H.264 to 4K60, 1080i50 is an eighth of that rate, and the CPU
+// deinterlacer's cost per picture is measured in tools/deinterlace_test. Bigger interlaced H.264 and
+// everything else keeps its decoder. The deinterlacing itself runs on the software path per picture
+// (src/media/deinterlace.hpp), whatever the codec (MPEG-2 and DV are software already).
+inline constexpr long long kInterlacedH264SoftwareUpToPixels = 1920ll * 1088ll;
+
+// True when an H.264 stream the sequence parameters call interlaced, of this size, is decoded in
+// software. width / height: the stream's size (the coded size from the sequence parameters when the
+// container has none).
+inline bool h264InterlacedInSoftware(bool spsInterlaced, int width, int height) {
+    return spsInterlaced && width > 0 && height > 0 &&
+           static_cast<long long>(width) * height <= kInterlacedH264SoftwareUpToPixels;
+}
+
 }  // namespace pixelvr::decoder_policy
