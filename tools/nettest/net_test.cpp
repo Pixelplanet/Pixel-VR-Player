@@ -4409,7 +4409,9 @@ void vaultInFlightTest() {
 // Downloads from a vault share (run in the vault child): they write into the vault's own download
 // folder, never the normal one; the per-file rows work as elsewhere; a stop that keeps finished
 // files encrypts them into the vault, so no plain copy is left; locked, no row, word or file of
-// them stays.
+// them stays. Retry (second review, finding 2): refused only when files of the job were really
+// stored in the vault (Keep) — a stop that stored nothing (Delete, or nothing had finished)
+// retries, into the vault's download folder as it is now.
 void vaultDownloadTests(const Target& t) {
     const std::string tag = "download/vault/" + t.id + ": ";
     SmbCredentialsManager& creds = SmbCredentialsManager::instance();
@@ -4556,14 +4558,31 @@ void vaultDownloadTests(const Target& t) {
               tag + (mode == 1 ? "Stop, Keep Files: the finished files are encrypted into the vault, no plain copy left"
                                : "Stop, Delete Files: nothing of the run is left, no plain copy anywhere"),
               std::to_string(plainFilesUnder(incoming)) + " plain files left in the vault's download folder");
-        // A vault download that ended is not retried: its finished files were encrypted into the
-        // vault (Keep) or removed (Delete), so a retry cannot tell what is missing and would fetch
-        // everything again, into the vault a second time.
+        // Retry (second review, finding 2): refused only when files of this job were really stored
+        // in the vault. Keep encrypted them into it, so a retry cannot tell what is missing and
+        // would fetch everything again into the vault a second time. Delete removed the run's
+        // files and folders and stored nothing, so the row offers its retry and retryJob takes it:
+        // it fetches what is missing — everything — once, into the vault's download folder as it
+        // is now.
         int ji = -1;
         for (int i = 0; i < static_cast<int>(b.downloadJobs().size()); ++i) {
             if (b.downloadJobs()[static_cast<size_t>(i)].uri == uri) ji = i;
         }
-        check(ji >= 0 && !b.retryJob(ji), tag + "a vault download that ended is not retried");
+        if (mode == 1) {
+            check(ji >= 0 && !dlmodel::jobRetryable(b.downloadJobs()[static_cast<size_t>(ji)]) && !b.retryJob(ji),
+                  tag + "a vault download whose files went into the vault is not retried");
+        } else {
+            const bool retried = ji >= 0 && dlmodel::jobRetryable(b.downloadJobs()[static_cast<size_t>(ji)]) && b.retryJob(ji);
+            check(retried, tag + "a vault download that stored nothing retries", b.status());
+            if (retried) {
+                // The retry re-fetches from the share; stop it again (Delete) so no run is left
+                // behind, whenever in its first file the stop lands (a retry that completed settles
+                // into the vault, which also leaves nothing plain here).
+                b.stopDownload(2);
+                check(pumpUntil(b, [&] { return !b.downloadActive() && !vm.migrating() && plainFilesUnder(incoming) == 0; }, 240),
+                      tag + "the retried run leaves nothing plain in the vault's download folder");
+            }
+        }
         // Locked: no row, no word, no file of the download is left.
         vm.lock();
         b.forgetPrivate();
@@ -4571,6 +4590,29 @@ void vaultDownloadTests(const Target& t) {
             check(b.downloadJobs().empty() && b.status().empty(), tag + "locked: no download row or status word about it is left");
             check(plainFilesUnder(incoming) == 0, tag + "locked: the vault's download folder holds nothing plain");
         }
+    }
+    // Second review, finding 2, the single-file case: a vault file stopped before it finished
+    // stored nothing (a single-file stop never settles), so its row offers the retry and retryJob
+    // takes it, into the vault's download folder as it is now.
+    if (check(vaultUnlock(), tag + "the vault is open for the single-file stop")) {
+        Browser b;
+        b.setDownloadDir(plain.string());
+        b.startDownload(uri + "/v0.bin", "v0.bin", false);
+        const bool flying = pumpUntil(b, [&] { return b.downloadActive(); }, 60);
+        b.stopDownload(1);  // Keep Files: nothing had finished, so nothing is stored
+        const bool ended = pumpUntil(b, [&] { return !b.downloadActive() && !vm.migrating(); }, 120);
+        int ji = -1;
+        for (int i = 0; i < static_cast<int>(b.downloadJobs().size()); ++i) {
+            if (b.downloadJobs()[static_cast<size_t>(i)].uri == uri + "/v0.bin") ji = i;
+        }
+        const bool retried = flying && ended && ji >= 0 && dlmodel::jobRetryable(b.downloadJobs()[static_cast<size_t>(ji)]) && b.retryJob(ji);
+        check(retried, tag + "a single vault file stopped before it finished retries", b.status());
+        if (retried) {
+            b.stopDownload(2);  // (stop the retried run again, so no run is left behind)
+            pumpUntil(b, [&] { return !b.downloadActive() && !vm.migrating() && plainFilesUnder(incoming) == 0; }, 240);
+        }
+        vm.lock();
+        b.forgetPrivate();
     }
     removeSrc();
     fs::remove_all(plain, ec);
