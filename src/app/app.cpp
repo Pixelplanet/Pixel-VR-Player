@@ -99,6 +99,18 @@ std::string formatName(const std::string& path) {
     return path;
 }
 
+// "vr" or "3d" somewhere in the file's name, or as a word of its own in a folder's ("VR Clips", not "PixelVRPlayer").
+bool hasVrOr3dMark(const std::string& lower) {
+    const std::size_t name = lower.find_last_of('/') + 1;  // (0 without a folder)
+    for (const char* mark : {"vr", "3d"}) {
+        for (std::size_t at = lower.find(mark); at != std::string::npos; at = lower.find(mark, at + 1)) {
+            const auto wordChar = [&](std::size_t i) { return i < lower.size() && (std::isalnum(static_cast<unsigned char>(lower[i])) || (lower[i] & 0x80)); };
+            if (at >= name || (!(at > 0 && wordChar(at - 1)) && !wordChar(at + 2))) return true;
+        }
+    }
+    return false;
+}
+
 // (`stereo`: the 3D layout found in the file or its picture, when known.)
 bool is_vr180_media(const std::string& pathOrName, int w, int h, int stereo = -1) {
     const std::string lower = to_lower(pathOrName);
@@ -120,8 +132,8 @@ bool is_vr180_media(const std::string& pathOrName, int w, int h, int stereo = -1
             if (h >= 2600 && ar >= 1.90f && ar <= 2.10f) {
                 return true;
             }
-            // If name has any vr marker or 3d and ar is ~2.0
-            if ((contains(lower, "vr") || contains(lower, "3d")) && ar >= 1.85f && ar <= 2.15f) {
+            // If name has any vr marker or 3d and ar is ~2.0 (1.85 is also a common shape of flat films)
+            if (ar >= 1.85f && ar <= 2.15f && hasVrOr3dMark(lower)) {
                 return true;
             }
         }

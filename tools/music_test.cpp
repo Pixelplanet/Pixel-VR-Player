@@ -4650,6 +4650,20 @@ void MusicAppTest::fisheyeBoundsOpens(const std::string& home) {
         fs::remove(p);
         fs::remove(q);
     }
+    // A cinema film (1.85:1) is not VR180 because a folder on the way has "vr" or "3d" inside a word. The word alone counts.
+    {
+        const struct { const char* path; int proj; } places[] = {{"MyPixelVRStuff/film.mp4", 0}, {"mp3dump/film.mp4", 0}, {"VR Clips/film.mp4", 2},
+                                                                 {"vr/film.mp4", 2}, {"plain/film_vr.mp4", 2}, {"plain/film.mp4", 0}};
+        for (const auto& s : places) {
+            const fs::path p = fs::path(home) / "shape" / s.path;
+            fs::create_directories(p.parent_path());
+            const bool made = runCmd("ffmpeg -v error -y -f lavfi -i testsrc2=s=1184x640:r=5:d=1 -c:v libx264 -preset ultrafast -pix_fmt yuv420p '" + p.string() + "'");
+            // (The scratch folder's own path must not matter either: nothing in it stands alone.)
+            check(made && open(p.string(), 0) && app.screens_[0].projection == s.proj, std::string("vr in the path: ") + s.path + (s.proj ? " is VR180" : " is flat"));
+            app.closeMedia(0);
+        }
+        fs::remove_all(fs::path(home) / "shape");
+    }
     // VR180 with nothing in its name or its data: two nearly square views side by side in a very high frame. A
     // 16:9 frame of that kind is a flat 3D film. The white middle of each eye fills the card of a VR180 video.
     const struct { const char* name; int w, h; int proj; } pairs[] = {
