@@ -97,7 +97,7 @@ Dynamically linked for audio output on Linux systems.
 ---
 
 ## 8. Samba Client Library (libsmbclient)
-- **License:** GNU Lesser General Public License (LGPL), version 3 or later
+- **License:** GNU General Public License (GPL), version 3 or later
 - **Website:** https://www.samba.org
 
 Dynamically linked for SMB network share streaming and discovery.
