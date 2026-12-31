@@ -3068,13 +3068,19 @@ void MediaEngine::Impl::decodeLoop() {
 
         // Ordinary seeks keep their existing discard cap. A resume after a step uses the
         // stepped frame's exact timestamp and runs through the whole preroll if needed.
+        // A discarded picture is never shown: it only feeds the comb memory (the check, without the
+        // deinterlacing work), so the first shown picture after the seek is already decided.
         if (resume.anchor != AV_NOPTS_VALUE) {
             if (resume.missed || ts == AV_NOPTS_VALUE || ts < resume.anchor ||
-                pic->decode_error_flags || (pic->flags & AV_FRAME_FLAG_CORRUPT)) return;
+                pic->decode_error_flags || (pic->flags & AV_FRAME_FLAG_CORRUPT)) {
+                if (!stepPacking) deinterlacer.absorb(pic);
+                return;
+            }
             const bool secondEye = frameSeq && fsIdx != -10 && fsFirst.ptsTicks == resume.anchor &&
                                    pairIndex == fsIdx + 1;
             if (ts > resume.anchor && !secondEye) {
                 resume.missed = true;
+                if (!stepPacking) deinterlacer.absorb(pic);
                 return;
             }
         } else if (videoDiscardUntil >= 0.0) {
@@ -3082,11 +3088,26 @@ void MediaEngine::Impl::decodeLoop() {
             if (early && discardCount < kMaxDiscardFrames &&
                 std::chrono::duration<double>(clock::now() - lastSeekWall).count() < kMaxDiscardSec) {
                 ++discardCount;
+                if (!stepPacking) deinterlacer.absorb(pic);
                 return;
             }
             PIXELVR_LOG_INFO("MediaEngine: seek target %.3f, first frame %.3f after %d dropped%s",
                              videoDiscardUntil, pts, discardCount, early ? " (cap reached)" : "");
             videoDiscardUntil = -1.0;
+        }
+
+        // Interlaced pictures on the software path are deinterlaced on the CPU
+        // (src/media/deinterlace.hpp); hardware (dma-buf) pictures are returned unchanged. Only past
+        // the discards above: a preroll picture is never shown, so it must not pay the deinterlacing
+        // (a seek used to pay it for every dropped picture). Step scans pack their pictures as they
+        // come (stepPacking) and keep today's path; the timestamps, tags and geometry process_video
+        // reads below are the work picture's too (av_frame_copy_props copies them).
+        if (!stepPacking) {
+            const AVFrame* show = deinterlacer.process(pic, deintWork);
+            if (show != pic && deinterlacer.stats().deinterlaced == 1) {
+                PIXELVR_LOG_INFO("MediaEngine: interlaced pictures: deinterlacing on the CPU");
+            }
+            pic = show;
         }
 
         const bool isDrm =
@@ -3463,13 +3484,7 @@ void MediaEngine::Impl::decodeLoop() {
             if (video) {
                 progressReset();  // (frames dropped after a seek count: the decoder works)
                 startGuard.picture();
-                // Interlaced pictures on the software path are deinterlaced on the CPU
-                // (src/media/deinterlace.hpp); hardware (dma-buf) pictures are returned unchanged.
-                const AVFrame* show = deinterlacer.process(frame, deintWork);
-                if (show != frame && deinterlacer.stats().deinterlaced == 1) {
-                    PIXELVR_LOG_INFO("MediaEngine: interlaced pictures: deinterlacing on the CPU");
-                }
-                process_video(show);
+                process_video(frame);  // (the deinterlacer runs inside, past the seek discards)
                 lastVideoOut = clock::now();  // (process_video may have waited for a queue slot)
             }
 #ifdef PIXELVR_HAVE_PULSE
