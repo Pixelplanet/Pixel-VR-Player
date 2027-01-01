@@ -1940,7 +1940,7 @@ struct MusicAppTest {
         check(shows("On") && !app.playbackMemory_.find(a), "swap: from Files: a renamed file still has its row and state");
         app.chooseFormatRow("3D TB|Top-bottom 3D (over-under)");
         const auto* kept = app.playbackMemory_.find(renamed);
-        check(kept && kept->swapEyes && kept->stereo == 2 && kept->position == 90.0 && has(renamed + "\t90\t0\t2\t"),
+        check(kept && kept->swapEyes && kept->stereo == 2 && kept->position == 90.0 && has(renamed + "\t90p\t0\t2\t"),
               "swap: from Files: a format chosen for it keeps the swap and the position");
         check(open(renamed, 0) && app.screens_[0].stereo == 2 && app.screens_[0].swapEyes, "swap: and it plays that way");
         app.closeMedia(0);

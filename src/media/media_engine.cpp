@@ -5759,6 +5759,7 @@ void MediaEngine::Impl::decodeLoop() {
                     avformat_seek_file(format, -1, INT64_MIN, ts, ts, 0) < 0) {
                     moved = avformat_seek_file(format, -1, INT64_MIN, ts, INT64_MAX, 0) >= 0;
                 }
+                if (!running.load()) break;  // (close() broke the seek off)
                 // A live stream cannot be moved: it goes on where it is, and nothing is dropped on the way to a
                 // place it may never reach (the sound stayed off). A music file of known length reads on to it.
                 if (audioOnly && srcDuration > 0.0) moved = true;
@@ -5953,6 +5954,10 @@ void MediaEngine::Impl::decodeLoop() {
             replay.pop_front();
         } else {
             readResult = av_read_frame(format, packet);
+        }
+        if (!running.load()) {  // (close() broke the read off: neither an error nor the end)
+            av_packet_unref(packet);
+            break;
         }
         if (readResult >= 0 && packet->stream_index == videoStream && isOrphan(packet)) {
             av_packet_unref(packet);
