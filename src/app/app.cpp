@@ -14613,7 +14613,8 @@ int App::run() {
             // stick is back in the middle, wherever the laser is by then.)
             const bool stripOk = barOk && !wasHudDismissed;
             const float stripStick = filmstripStick_.update(
-                stripOk && renderer_.filmstripActive() && renderer_.pointerOnFilmstrip(),
+                stripOk && renderer_.filmstripActive() && renderer_.pointerOnFilmstrip(), scrubbing_,
+                {rawIn.thumbstickLX, rawIn.thumbstickLY, rawIn.thumbstickRX, rawIn.thumbstickRY},
                 {in.thumbstickLX, in.thumbstickLY, in.thumbstickRX, in.thumbstickRY, in.thumbstickX, in.thumbstickY});
             if (stripOk) filmstripInput(selectedScreen_, in, stripStick);
             // Multi-screen: point at a screen and pull the trigger to select it; the

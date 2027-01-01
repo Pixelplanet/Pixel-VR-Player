@@ -2067,17 +2067,19 @@ static void testFilmstripAndSteps() {
     few.dragBy(0.3f);
     check(near(few.itemX(2), 0.0f) && !few.awayFromCurrent(), "nothing to scroll then (no button)");
 
-    // The sticks and the strip: a push that starts on it moves the strip and never the video.
+    // The sticks and the strip: a push left / right on it moves the strip and never the video.
     {
         struct Pad {
             FilmstripStick fs;
             float lx = 0, ly = 0, rx = 0, ry = 0, x = 0, y = 0;
+            bool scrubbing = false, blanked = false;
             float go(bool on, float lx_, float ly_, float rx_, float ry_) {
                 lx = lx_, ly = ly_, rx = rx_, ry = ry_;
                 const bool right = rx * rx + ry * ry > lx * lx + ly * ly;  // (as XrContext combines them)
                 x = right ? rx : lx;
                 y = right ? ry : ly;
-                return fs.update(on, {lx, ly, rx, ry, x, y});
+                if (blanked) lx = ly = rx = ry = x = y = 0.0f;  // (the grip's combo gate, a grabbed screen)
+                return fs.update(on, scrubbing, {lx_, ly_, rx_, ry_}, {lx, ly, rx, ry, x, y});
             }
             bool quiet() const { return lx == 0 && ly == 0 && rx == 0 && ry == 0 && x == 0 && y == 0; }
         };
@@ -2090,15 +2092,22 @@ static void testFilmstripAndSteps() {
         }
         check(quiet && push > 0.9f, "right stick on the strip: the strip gets the push, no scrub at any point of it");
         check(p.go(false, 0, 0, 0.9f, 0) == 0.0f && p.quiet(), "the laser leaves the strip, stick still held: still no scrub");
+        p.blanked = true;
+        p.go(false, 0, 0, 0.9f, 0);
+        p.blanked = false;
+        check(p.go(false, 0, 0, 0.9f, 0) == 0.0f && p.quiet(), "nor after a grip press blanked the held stick for a while");
         quiet = true;
-        for (float v = 0.9f; v > 0.1f; v -= 0.02f) { p.go(false, 0, 0, v, 0); quiet = quiet && p.quiet(); }
+        for (float v = 0.9f; v > 0.15f; v -= 0.02f) { p.go(false, 0, 0, v, 0); quiet = quiet && p.quiet(); }
         check(quiet, "nor while the stick is let go");
-        p.go(false, 0, 0, 0.0f, 0);
-        check(p.go(false, 0, 0, 0.5f, 0) == 0.0f && p.rx == 0.5f && p.x == 0.5f, "the next push off the strip scrubs again");
-        check(p.go(true, 0, 0, 0.8f, 0) == 0.0f && p.rx == 0.8f, "a scrub under way goes on when the laser crosses the strip");
+        p.go(false, 0, 0, 0.12f, 0);
+        check(p.go(false, 0, 0, 0.5f, 0) == 0.0f && p.rx == 0.5f && p.x == 0.5f,
+              "the next push off the strip scrubs again (also with a stick that rests at 0.12)");
+        p.scrubbing = true;
+        check(p.go(true, 0, 0, 0.8f, 0) == 0.0f && p.rx == 0.8f && p.x == 0.8f, "a scrub under way goes on when the laser crosses the strip");
         Pad l;
+        l.go(false, 0.2f, 0, 0, 0);
         push = l.go(true, -0.9f, 0.2f, 0, 0);
-        check(push < -0.8f && l.quiet(), "left stick on the strip: the strip moves, no 30 s skip, the screen stays");
+        check(push < -0.8f && l.quiet(), "left stick on the strip: it moves, no 30 s skip, also when the stick was a little off before");
         check(l.go(false, -0.9f, 0, 0, 0) == 0.0f && l.quiet(), "and no skip when the laser leaves the strip");
         Pad u;
         push = u.go(true, 0, 0, 0.3f, 0.9f);
@@ -2106,12 +2115,21 @@ static void testFilmstripAndSteps() {
               "up / down on the strip still moves the screen; its drift sideways does nothing");
         push = u.go(true, 0, 0, 0.9f, 0.3f);
         check(push == 0.9f && u.quiet(), "turned clearly sideways: the strip's from there");
+        Pad d;
+        d.go(true, 0, 0, 0.26f, 0.20f);
+        check(d.go(true, 0, 0, 0.30f, 0.95f) == 0.0f && d.ry == 0.95f && d.y == 0.95f && d.rx == 0,
+              "a push up that starts a little slanted moves the screen");
+        Pad o;
+        o.go(true, 0, 0, 0.1f, 0.9f);
+        check(o.go(false, 0, 0, 0.7f, 0.7f) == 0.0f && o.rx == 0.7f && o.x == 0.7f && o.ry == 0.7f,
+              "pushed up on the strip, then off it: both directions are the screen's again (pan and tilt)");
         Pad b;
-        b.go(false, 0, 0, 0.5f, 0);
+        b.scrubbing = true;
         push = b.go(true, 0.9f, 0, 0.5f, 0);
         check(push == 0.9f && b.lx == 0 && b.rx == 0.5f, "both sticks: each is the strip's or the video's by itself");
         Pad z;
         check(z.go(true, 0, 0, 0.1f, -0.1f) == 0.0f && z.rx == 0.1f && z.ry == -0.1f, "a stick at rest is left alone");
+        check(z.go(false, 0.9f, 0.1f, 0, 0) == 0.0f && z.lx == 0.9f && z.ly == 0.1f && z.x == 0.9f, "away from the strip nothing is touched");
     }
     few.reset(0, S, G, W);
     few.range(0.0f, first, last);
