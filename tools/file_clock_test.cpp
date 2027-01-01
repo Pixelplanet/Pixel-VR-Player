@@ -10,6 +10,7 @@
 #include "media/media_engine.hpp"
 #include "media/scrub_preview.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -83,7 +84,8 @@ struct Loop {
     }
 };
 
-void wholeFile(const fs::path& file, const std::string& name) {
+// `keys`: how far apart the full pictures that have a time of their own are, at most.
+void wholeFile(const fs::path& file, const std::string& name, double keys) {
     MediaEngine media;
     media.setAudioSinkForTest([](const int16_t*, size_t) {});
     if (!media.open(file.string())) {
@@ -135,6 +137,15 @@ void wholeFile(const fs::path& file, const std::string& name) {
     loop.run(0.05);
     check(asked && !media.scrubPreviewFailed() && loop.pictureTime() > 8.0 && loop.pictureTime() < 9.8, name + ": the scrub's picture",
           num(loop.pictureTime()));
+    // The stick on the move: each picture is from its own place, also back again.
+    for (const double to : {1.7, 4.7, 7.7, 10.7, 5.7, 2.7, 3.7}) {
+        bool taken = false;
+        loop.run(3, [&] { return taken = media.scrubPreview(to, false); });
+        loop.run(5, [&] { return !media.scrubPreviewBusy(); });
+        loop.run(0.05);
+        check(taken && !media.scrubPreviewFailed() && loop.pictureTime() > to - keys - 0.2 && loop.pictureTime() < to + 0.15 && loop.damage() < 8.0,
+              name + ": scrubbing over " + num(to), num(loop.pictureTime()));
+    }
     skip(9.5, "letting the stick go", [&] { media.endScrub(9.5); });
     media.beginScrub();
     skip(9.5, "a scrub taken back", [&] { media.endScrub(-1.0); });
@@ -171,6 +182,80 @@ void wholeFile(const fs::path& file, const std::string& name) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
     check(shown > 5.5 && shown < 7.8, name + ": the time line's picture", num(shown));
+}
+
+// An HLS list: with an end it skips like a file, also to its very end; a live one stays where it is, with sound.
+void stream(const fs::path& file, const std::string& name, bool live) {
+    std::atomic<size_t> heard{0};  // (loud samples)
+    MediaEngine media;
+    media.setAudioSinkForTest([&heard](const int16_t* s, size_t n) {
+        for (size_t i = 0; i < n * 2; ++i) heard += std::abs(s[i]) > 200 ? 1 : 0;
+    });
+    if (!media.open(file.string())) {
+        check(false, name + ": opens");
+        return;
+    }
+    Loop loop{media, {}};
+    media.setPaused(false);
+    loop.run(5, [&] { return media.position() > 0.3 && heard > 0; });
+    check(heard > 0 && media.position() < 2.0, name + ": plays from 0", num(media.position()) + " of " + num(media.duration()));
+    if (live) {
+        check(media.duration() <= 0.0, name + ": has no length", num(media.duration()));
+        media.seek(1200.0);
+        loop.run(0.3);
+        const size_t before = heard;
+        loop.run(1.0);
+        check(heard > before + 1000, name + ": a place that is not there: the sound goes on", std::to_string(heard - before));
+        check(!media.seekPending() && media.position() < 20.0, name + ": and so does the clock", num(media.position()));
+        loop.run(6.0);  // (no new parts come: the reader waits for them)
+        const auto t0 = Clock::now();
+        std::atomic<bool> closed{false};
+        std::thread watch([&] {
+            for (int i = 0; i < 1000 && !closed; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            if (!closed) {
+                check(false, name + ": closes while it waits for new parts", "not within 10 s");
+                std::fflush(stdout);
+                std::_Exit(1);
+            }
+        });
+        media.close();
+        closed = true;
+        watch.join();
+        check(Clock::now() - t0 < std::chrono::seconds(1), name + ": closes while it waits for new parts",
+              num(std::chrono::duration<double>(Clock::now() - t0).count()) + " s");
+        return;
+    } else {
+        for (const double to : {8.0, 3.0, 10.5}) {
+            media.seek(to);
+            loop.run(5, [&] { return !media.seekPending(); });
+            const size_t before = heard;
+            loop.run(0.5);
+            check(near(media.position(), to + 0.5, 0.4) && near(loop.pictureTime(), media.position(), 0.2) && heard > before + 1000,
+                  name + ": a skip to " + num(to) + ", with sound", num(media.position()) + ", picture " + num(loop.pictureTime()));
+        }
+        media.seek(3.0);
+        loop.run(5, [&] { return !media.seekPending(); });
+        media.seek(media.duration());
+        const bool ended = loop.run(5, [&] { return media.eof(); });
+        check(ended && media.position() > kLength - 0.5, name + ": a skip to the very end ends it", num(media.position()));
+    }
+    media.close();
+}
+
+// A DVD file whose sound comes before its first picture is complete: two sound sectors move to second place.
+bool soundFirst(const fs::path& from, const fs::path& to) {
+    std::ifstream in(from, std::ios::binary);
+    std::string all(std::istreambuf_iterator<char>(in), {}), sound, rest;
+    constexpr size_t kSector = 2048;
+    int moved = 0;
+    for (size_t at = kSector; at < all.size(); at += kSector) {
+        const std::string s = all.substr(at, kSector);
+        const bool isSound = s.find(std::string("\x00\x00\x01\xc0", 4)) != std::string::npos && s.find(std::string("\x00\x00\x01\xe0", 4)) == std::string::npos;
+        if (isSound && moved < 2) sound += s, ++moved;
+        else rest += s;
+    }
+    std::ofstream(to, std::ios::binary) << all.substr(0, kSector) << sound << rest;
+    return moved == 2;
 }
 
 void realFile(const std::string& file, const std::string& name) {
@@ -236,13 +321,28 @@ int main(int argc, char** argv) {
     made = made && make(h264, dir / "plain.mp4") && make(h264, dir / "camera.mts") &&
            make(h264 + "-output_ts_offset 600 -f mpegts", dir / "ten_minutes.ts") &&
            make(h264 + "-output_ts_offset 50000 -f mpegts", dir / "fourteen_hours.ts") &&
-           make(dvd + "-output_ts_offset 3000 -f vob", dir / "dvd.vob");
+           make(dvd + "-output_ts_offset 3000 -f vob", dir / "dvd.vob") &&
+           soundFirst(dir / "dvd.vob", dir / "sound_first.vob") &&
+           make(in + "-c:v mpeg1video -b:v 1150k -minrate 1150k -maxrate 1150k -bufsize 327680 -g 12 -bf 2 -c:a mp2 -f mpeg", dir / "video_cd.mpg") &&
+           // (Pictures so small that many share a time stamp: most full pictures have none.)
+           make(in + "-c:v mpeg1video -q:v 2 -g 12 -bf 2 -c:a mp2 -f mpeg", dir / "small_pictures.mpg") &&
+           make(h264 + "-hls_time 2 -hls_playlist_type vod", dir / "stream.m3u8");
+    if (made) {  // (the same list without its end: a live one)
+        std::ifstream list(dir / "stream.m3u8");
+        std::ofstream live(dir / "live.m3u8");
+        for (std::string line; std::getline(list, line);) {
+            if (line.find("ENDLIST") == std::string::npos && line.find("PLAYLIST-TYPE") == std::string::npos) live << line << "\n";
+        }
+    }
     check(made, "test files");
     if (made) {
         std::vector<std::thread> all;  // (each mostly waits)
-        for (const char* f : {"plain.mp4", "camera.mts", "ten_minutes.ts", "fourteen_hours.ts", "dvd.vob"}) {
-            all.emplace_back([&dir, f] { wholeFile(dir / f, f); });
+        for (const char* f : {"plain.mp4", "camera.mts", "ten_minutes.ts", "fourteen_hours.ts", "dvd.vob", "sound_first.vob", "video_cd.mpg"}) {
+            all.emplace_back([&dir, f] { wholeFile(dir / f, f, 1.0); });
         }
+        all.emplace_back([&dir] { wholeFile(dir / "small_pictures.mpg", "small_pictures.mpg", 7.0); });
+        all.emplace_back([&dir] { stream(dir / "stream.m3u8", "stream.m3u8", false); });
+        all.emplace_back([&dir] { stream(dir / "live.m3u8", "live.m3u8", true); });
         for (std::thread& t : all) t.join();
     }
     std::printf("%d checks, %d failed\n", gChecks, gFailed);

@@ -50,7 +50,8 @@ bool seekMpegKeyframe(AVFormatContext* fmt, int stream, int64_t target, const Wa
     AVPacket* pk = av_packet_alloc();
     if (pk == nullptr) return false;
     const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
-    int64_t found = -1;
+    int64_t found = -1;    // the last keyframe with a time stamp of its own
+    int64_t untimed = -1;  // and without (small pictures share one): read from there, its time is not known
     bool stop = false;
     for (const int64_t back : {second, 3 * second, 8 * second, 20 * second}) {  // (TV: half a second to two from key to key; some capture boxes: 10 and more)
         const int64_t from = av_sat_sub64(target, back);
@@ -62,9 +63,14 @@ bool seekMpegKeyframe(AVFormatContext* fmt, int stream, int64_t target, const Wa
             if (stop || av_read_frame(fmt, pk) < 0) break;
             bool past = false;
             if (pk->stream_index == stream) {
-                const int64_t pts = pk->pts != AV_NOPTS_VALUE ? pk->pts : pk->dts;
                 const int64_t dts = pk->dts != AV_NOPTS_VALUE ? pk->dts : pk->pts;
-                if ((pk->flags & AV_PKT_FLAG_KEY) != 0 && pts != AV_NOPTS_VALUE && pts <= target && pk->pos >= 0) found = pk->pos;
+                if ((pk->flags & AV_PKT_FLAG_KEY) != 0 && pk->pos >= 0) {
+                    if (pk->pts != AV_NOPTS_VALUE) {
+                        if (pk->pts <= target) found = pk->pos;
+                    } else if (dts != AV_NOPTS_VALUE && dts <= target) {
+                        untimed = pk->pos;
+                    }
+                }
                 past = dts != AV_NOPTS_VALUE && dts > target;  // (no later packet is shown before the target)
             }
             av_packet_unref(pk);
@@ -73,6 +79,7 @@ bool seekMpegKeyframe(AVFormatContext* fmt, int stream, int64_t target, const Wa
         if (found >= 0 || stop || fromStart) break;
     }
     av_packet_free(&pk);
+    if (found < 0) found = untimed;
     return found >= 0 && wanted() && avformat_seek_file(fmt, -1, found, found, found, AVSEEK_FLAG_BYTE) >= 0;
 }
 

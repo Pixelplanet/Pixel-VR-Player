@@ -1590,6 +1590,7 @@ struct MediaEngine::Impl {
     std::thread thread;
     std::atomic<bool> running{false};
     std::atomic<bool> openAborted{false};
+    std::atomic<bool> closing{false};  // close() waits for the decode thread: its read gives up (a live stream without news)
     decoder_policy::OpenClaim openClaim;
     std::atomic<bool> eof{false};
     std::atomic<bool> paused{false};
@@ -1946,7 +1947,8 @@ struct MediaEngine::Impl {
     std::function<void(const int16_t*, size_t)> testSink = newEngineSinkForTest;  // setAudioSinkForTest
 #endif
     static int engineInterrupt(void* opaque) {
-        return static_cast<MediaEngine::Impl*>(opaque)->openAborted.load(std::memory_order_relaxed) ? 1 : 0;
+        const auto* im = static_cast<const MediaEngine::Impl*>(opaque);
+        return im->openAborted.load(std::memory_order_relaxed) || im->closing.load(std::memory_order_relaxed) ? 1 : 0;
     }
 
     ~Impl() {
@@ -2968,6 +2970,7 @@ void MediaEngine::Impl::decodeLoop() {
         }
     };
     auto lastSeekWall = clock::now() - std::chrono::seconds(1);
+    auto discardSince = lastSeekWall;  // when the last seek's decoding began (finding the place does not count)
     // Frame-accurate seeking: the demuxer lands on the keyframe at or before
     // the target, so video frames and audio before the target are decoded and
     // dropped (-1 = not discarding). The caps bound the frozen wait on a very
@@ -3094,9 +3097,10 @@ void MediaEngine::Impl::decodeLoop() {
                 return;
             }
         } else if (videoDiscardUntil >= 0.0) {
-            const bool early = ts != AV_NOPTS_VALUE && pts < videoDiscardUntil - halfFrame;
+            // (MPEG streams: small pictures share a time stamp, and after a seek the first ones may have none.)
+            const bool early = ts != AV_NOPTS_VALUE ? pts < videoDiscardUntil - halfFrame : isMpegStream(format);
             if (early && discardCount < kMaxDiscardFrames &&
-                std::chrono::duration<double>(clock::now() - lastSeekWall).count() < kMaxDiscardSec) {
+                std::chrono::duration<double>(clock::now() - discardSince).count() < kMaxDiscardSec) {
                 ++discardCount;
                 if (!stepPacking) deinterlacer.absorb(pic);
                 return;
@@ -5742,13 +5746,23 @@ void MediaEngine::Impl::decodeLoop() {
 #endif
             resume.anchor = resumeTicks;
             resume.missed = false;
+            bool moved = true;
             if (resumeTicks == AV_NOPTS_VALUE) {
-                const int64_t ts = static_cast<int64_t>(seekTo * AV_TIME_BASE);
+                int64_t ts = static_cast<int64_t>(seekTo * AV_TIME_BASE);
+                // (FFmpeg refuses a place in the last hundredths of a second of an HLS list. The pictures before
+                // the target are dropped below as always.)
+                if (srcDuration > 0.0 && format->iformat != nullptr && std::strcmp(format->iformat->name, "hls") == 0) {
+                    ts = std::min(ts, static_cast<int64_t>(toFileClock(std::max(0.0, srcDuration - 1.0)) * AV_TIME_BASE));
+                }
                 const auto wanted = [&] { return running.load() && seekTarget.load() < 0.0; };
                 if ((audioOnly || !seekMpegKeyframe(format, videoStream, av_rescale_q(ts, AV_TIME_BASE_Q, timeBase), wanted)) &&
                     avformat_seek_file(format, -1, INT64_MIN, ts, ts, 0) < 0) {
-                    avformat_seek_file(format, -1, INT64_MIN, ts, INT64_MAX, 0);
+                    moved = avformat_seek_file(format, -1, INT64_MIN, ts, INT64_MAX, 0) >= 0;
                 }
+                // A live stream cannot be moved: it goes on where it is, and nothing is dropped on the way to a
+                // place it may never reach (the sound stayed off). A music file of known length reads on to it.
+                if (audioOnly && srcDuration > 0.0) moved = true;
+                if (!moved) PIXELVR_LOG_INFO("MediaEngine: this stream cannot be moved to another place: it goes on");
             } else {
                 // DTS-based indexes can land past the anchor in presentation order.
                 if (clock::now() >= resume.deadline) continue;
@@ -5815,13 +5829,14 @@ void MediaEngine::Impl::decodeLoop() {
             haveClock = false;
             masterClock.store(seekTo);
             playClock.reset();  // the next presented frame re-anchors the clock
-            videoDiscardUntil = audioOnly ? -1.0 : seekTo;
+            videoDiscardUntil = audioOnly || !moved ? -1.0 : seekTo;
             fsIdx = -10;  // FS3D: a pair never spans a seek
-            audioDiscardUntil = seekTo;
+            audioDiscardUntil = moved ? seekTo : -1.0;
 #ifdef PIXELVR_HAVE_PULSE
             endTrimmed = 0;
 #endif
             discardCount = 0;
+            discardSince = clock::now();
             eofFlushed = false;
             readRetries = 0;
             midReadErrors = 0;
@@ -6662,9 +6677,7 @@ bool MediaEngine::open(const std::string& path, bool startPaused) {
             close();
             return false;
         }
-        impl_->format->interrupt_callback.callback = [](void* opaque) -> int {
-            return static_cast<MediaEngine::Impl*>(opaque)->openAborted.load(std::memory_order_relaxed) ? 1 : 0;
-        };
+        impl_->format->interrupt_callback.callback = &Impl::engineInterrupt;
         impl_->format->interrupt_callback.opaque = impl_.get();
         impl_->format->pb = impl_->avio;
         impl_->format->flags |= AVFMT_FLAG_CUSTOM_IO;
@@ -6695,9 +6708,7 @@ bool MediaEngine::open(const std::string& path, bool startPaused) {
         av_dict_free(&httpOpts);
         return false;
     }
-    impl_->format->interrupt_callback.callback = [](void* opaque) -> int {
-        return static_cast<MediaEngine::Impl*>(opaque)->openAborted.load(std::memory_order_relaxed) ? 1 : 0;
-    };
+    impl_->format->interrupt_callback.callback = &Impl::engineInterrupt;
     impl_->format->interrupt_callback.opaque = impl_.get();
     const int openRc = avformat_open_input(&impl_->format, path.c_str(), nullptr, &httpOpts);
     av_dict_free(&httpOpts);
@@ -7454,6 +7465,7 @@ void MediaEngine::close() {
         return;
     }
     impl_->running.store(false);
+    impl_->closing.store(true);
     impl_->stopSubtitleCatchUp();
     {
         std::shared_ptr<SubtitleText> text;  // (let go of outside the lock: its worker is waited for)
@@ -7486,6 +7498,7 @@ void MediaEngine::close() {
         impl_->thread.join();
     }
     impl_->teardown();
+    impl_->closing.store(false);
     impl_->dropGapless();  // (a next track being prepared, or the old one after a change: freed on the worker)
     if (impl_->subCodec != nullptr) avcodec_free_context(&impl_->subCodec);  // (the decode thread is gone)
     impl_->subCodecStream = -1;
@@ -7728,6 +7741,8 @@ bool MediaEngine::frameSequential() const { return impl_ && impl_->frameSeq; }
 double MediaEngine::frameRate() const {
     return impl_ ? (impl_->frameSeq ? impl_->frameRate / 2.0 : impl_->frameRate) : 0.0;  // FS3D: per eye
 }
+double MediaEngine::ownClockStart() const { return impl_ ? impl_->fileStart.load() : 0.0; }
+
 double MediaEngine::videoStartTime() const { return impl_ ? impl_->fromFileClock(impl_->videoStartTime) : 0.0; }
 bool MediaEngine::eof() const { return impl_->eof.load() && !impl_->stepResumePending(); }
 

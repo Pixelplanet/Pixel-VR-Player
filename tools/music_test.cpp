@@ -1792,6 +1792,23 @@ struct MusicAppTest {
             check(third.find("/v/one.mkv")->swapEyes && !third.find("/v/one.mkv")->keepEyes, "swap: and on again");
             fs::remove(state);
         }
+        {  // Positions saved before 1.31 are on the file's own clock; since then they count from the first picture.
+            { std::ofstream f(state); f << "/v/tv.m2ts\t2400\t-1\t-1\t100\n/v/film.mkv\t300\t-1\t-1\t90\n/v/new.mkv\t0\t0\t1\t80\n"; }
+            PlaybackMemory m;
+            m.load();
+            const auto at = [](PlaybackMemory& pm, const char* file, double start) { return pm.find(file)->resumeAt(start); };
+            check(at(m, "/v/tv.m2ts", 600.0) == 1800.0 && at(m, "/v/tv.m2ts", 3000.0) == 0.0 && at(m, "/v/film.mkv", 0.0) == 300.0,
+                  "resume: an old position in a TV recording is taken off the file's clock");
+            m.setPosition("/v/tv.m2ts", 2400.3, 7200.0);  // (the same number, now from the first picture)
+            m.setPosition("/v/new.mkv", 5.0, 7200.0);
+            m.save();
+            check(has("/v/tv.m2ts\t2400.3p\t-1\t-1\t") && has("/v/film.mkv\t300\t-1\t-1\t90\t\n") && has("/v/new.mkv\t0\t0\t1\t80\t\n"),
+                  "resume: a new position is marked, the other lines are unchanged");
+            PlaybackMemory again;
+            again.load();
+            check(at(again, "/v/tv.m2ts", 600.0) == 2400.3 && at(again, "/v/film.mkv", 0.0) == 300.0, "resume: read back as it was saved");
+            fs::remove(state);
+        }
         App app;
         app.playbackMemory_.load();
         const std::string row = "Swap Left and Right Eye: ";

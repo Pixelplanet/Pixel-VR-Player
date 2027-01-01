@@ -49,6 +49,7 @@ void PlaybackMemory::load() {
         try {
             Entry e;
             e.position = std::stod(f[1]);
+            e.fromFirstPicture = f[1].back() == 'p';
             // The projection field carries the lens: "2" as before, or "2f<angle>" for a fisheye.
             // (An older version reads "2f190" as 2 and keeps position, layout, subtitle and swap.)
             const std::size_t fpos = f[2].find('f');
@@ -92,7 +93,7 @@ void PlaybackMemory::save() {
             std::ofstream out(tmp, std::ios::trunc);
             for (const auto& [file, e] : rows) {
                 if (file.find('\t') != std::string::npos || file.find('\n') != std::string::npos) continue;
-                out << file << '\t' << e.position << '\t';
+                out << file << '\t' << e.position << (e.fromFirstPicture && e.position > 0.0 ? "p\t" : "\t");
                 // The lens rides in the projection field (no new field: a line with more than 8
                 // fields is dropped by the reader): "2f190" for a fisheye, "2" as before otherwise.
                 if (e.projection == 2 && e.lens.fisheye) out << "2f" << e.lens.hAngleOr180();
@@ -167,12 +168,13 @@ void PlaybackMemory::setPosition(const std::string& path, double position, doubl
                            (duration <= 0.0 || position <= duration - kResumeEndMarginSec);
     const double stored = resumable ? position : 0.0;
     const Entry* existing = find(path, fingerprint);
-    if (existing && std::abs(existing->position - stored) < 1.0 &&
+    if (existing && std::abs(existing->position - stored) < 1.0 && (existing->fromFirstPicture || (stored == 0.0 && existing->position == 0.0)) &&
         (fingerprint.empty() || existing->fingerprint == fingerprint)) {
         return;  // nothing new
     }
     Entry& e = touch(path);
     e.position = stored;
+    e.fromFirstPicture = true;
     if (!fingerprint.empty()) e.fingerprint = fingerprint;
 }
 

@@ -167,6 +167,9 @@ public:
     // Frame numbers count from here: the first picture's place in position()'s time (a few hundredths of a
     // second in many files). 0 if unknown or audio only.
     double videoStartTime() const;
+    // Where the file's own clock stands at its first picture (0 for ordinary files). Every time here counts from
+    // that picture; only positions saved before version 1.31 are on the file's clock.
+    double ownClockStart() const;
     // Frame-sequential 3D: -1 = detect (default), 0 = never, 1 = always (needs >= 40 fps); applies at
     // the next open(). frameSequential(): the open file is paired into SBS frames.
     void setFrameSequentialMode(int mode);

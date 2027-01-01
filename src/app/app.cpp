@@ -1942,13 +1942,13 @@ void App::finishLoadMedia(int slot, const std::string& playlistError) {
     }
     if (proj == VulkanRenderer::ProjectionMode::Flat) joinArrangement(slot);
     // Explicit seek (track switch / FS3D toggle) or resume where this file was left.
+    const double resumeAt = remembered != nullptr ? remembered->resumeAt(sc.engine.ownClockStart()) : 0.0;
     if (explicitSeek > 0.5 && (sc.engine.duration() <= 0.0 || explicitSeek < sc.engine.duration())) {
         sc.engine.seek(explicitSeek);
     } else if (!sameFile && (!fromQueue || (libraryStart && sc.musicSource.kind != MusicSource::Kind::Playlist)) &&
-               remembered != nullptr && remembered->position > 0.0 &&
-               (sc.engine.duration() <= 0.0 || remembered->position < sc.engine.duration())) {
-        sc.engine.seek(remembered->position);
-        PIXELVR_LOG_INFO("Resuming %s at %.1fs", log::shown(VaultManager::forLog(path)).c_str(), remembered->position);
+               resumeAt > 0.0 && (sc.engine.duration() <= 0.0 || resumeAt < sc.engine.duration())) {
+        sc.engine.seek(resumeAt);
+        PIXELVR_LOG_INFO("Resuming %s at %.1fs", log::shown(VaultManager::forLog(path)).c_str(), resumeAt);
     }
     // Opening a single music file plays only that file; Play Folder queues the folder.
     if (sc.engine.audioOnly()) {

@@ -17,6 +17,13 @@ public:
     static constexpr int kNoSubtitleChoice = -2;  // nothing picked by hand: the preferred-subtitles setting decides
     struct Entry {
         double position = 0.0;  // seconds; 0 = start from the beginning
+        // Counted from the first picture (since 1.31; stored as a "p" after the number, which older versions
+        // skip). Without it: on the file's own clock, which starts elsewhere in TV recordings.
+        bool fromFirstPicture = false;
+        // Where to go on in a file whose own clock starts at `clockStart` (MediaEngine::ownClockStart).
+        double resumeAt(double clockStart) const {
+            return fromFirstPicture ? position : position > clockStart ? position - clockStart : 0.0;
+        }
         int projection = -1;    // -1 = auto-detect, else ProjectionMode index
         int stereo = -1;        // -1 = auto-detect, else StereoMode index
         // The lens of a hand-picked immersive format (projection 2): a fisheye and its angle.

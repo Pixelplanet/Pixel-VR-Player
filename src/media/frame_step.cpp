@@ -218,8 +218,14 @@ struct Decoder {
     double scanMs = 0.0, pictureMs = 0.0;
     int logs = 0;
     // Live scrub: the index entry (byte position) of the GOP the decoder is in, and its newest picture.
+    // MPEG streams have no such index (theirs only holds places FFmpeg's seeks looked at): there the anchor itself.
     int64_t previewKeyPos = -1;
+    int64_t previewAnchor = AV_NOPTS_VALUE;
     int64_t previewLast = AV_NOPTS_VALUE;
+    void forgetPreview() {
+        previewKeyPos = -1;
+        previewAnchor = previewLast = AV_NOPTS_VALUE;
+    }
     // HDR tags (docs/HDR_TO_SDR.md section 6), filled on the first convert: the stream's, and the
     // peak from the first frame's side data when the container has none.
     HdrInfo streamHdr;
@@ -277,8 +283,7 @@ struct Decoder {
         avcodec_free_context(&codec);
         codecThreads = -1;
         dropStock();
-        previewKeyPos = -1;
-        previewLast = AV_NOPTS_VALUE;
+        forgetPreview();
         draining = false;
         const AVStream* stream = input.fmt->streams[source.stream];
         const AVCodec* dec = softwareDecoderFor(source.codec);
@@ -288,6 +293,7 @@ struct Decoder {
             avcodec_free_context(&codec);
             return false;
         }
+        codec->codec_id = source.codec;  // (MPEG-1 announced as MPEG-2, see sameCodec)
         codec->pkt_timebase = stream->time_base;
         codec->thread_count = threads;
         codec->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
@@ -299,26 +305,38 @@ struct Decoder {
         return false;
     }
 
+    // The container announces MPEG-1 video as MPEG-2; the player's own reader looked into the pictures.
+    static bool sameCodec(AVCodecID a, AVCodecID b) {
+        const auto mpeg12 = [](AVCodecID id) { return id == AV_CODEC_ID_MPEG1VIDEO || id == AV_CODEC_ID_MPEG2VIDEO; };
+        return a == b || (mpeg12(a) && mpeg12(b));
+    }
+
     bool openInput() {
         const auto interrupt = [](void* opaque) -> int { return static_cast<Decoder*>(opaque)->interrupted(); };
         // Read container headers only. Stream-info probing can pick a decoder from the global registry.
         if (!packet || !frame || !input.open(source.path, interrupt, this) || !input.fmt->pb ||
             !(input.fmt->pb->seekable & AVIO_SEEKABLE_NORMAL)) return false;
         // (A DVD's program stream has no header: its streams turn up with their first packets, in the order
-        // the player's own reader met them. Every use seeks first, so nothing read here is missed.)
-        for (int k = 0; k < 2000 && isMpegStream(input.fmt) && !interrupted() &&
-                        (source.stream >= static_cast<int>(input.fmt->nb_streams) ||
-                         input.fmt->streams[source.stream]->codecpar->codec_id != source.codec); ++k) {
+        // the player's own reader met them. Every use seeks first, so nothing read here is missed.) Read up to
+        // the first picture: after a seek FFmpeg would take the picture found there for the start of the file.
+        const bool headerless = isMpegStream(input.fmt) && std::strcmp(input.fmt->iformat->name, "mpeg") == 0;
+        const auto known = [&] {
+            if (source.stream >= static_cast<int>(input.fmt->nb_streams)) return false;
+            const AVStream* st = input.fmt->streams[source.stream];
+            return sameCodec(st->codecpar->codec_id, source.codec) && (!headerless || st->start_time != AV_NOPTS_VALUE);
+        };
+        for (int k = 0; k < 2000 && isMpegStream(input.fmt) && !interrupted() && !known(); ++k) {
             const int rc = av_read_frame(input.fmt, packet);
             av_packet_unref(packet);
             if (rc < 0) break;
         }
+        if (interrupted()) return false;  // (tried again)
         if (source.stream >= static_cast<int>(input.fmt->nb_streams)) return false;
         for (unsigned i = 0; i < input.fmt->nb_streams; ++i) {
             if (static_cast<int>(i) != source.stream) input.fmt->streams[i]->discard = AVDISCARD_ALL;
         }
         const AVStream* stream = input.fmt->streams[source.stream];
-        return stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && stream->codecpar->codec_id == source.codec &&
+        return stream->codecpar->codec_type == AVMEDIA_TYPE_VIDEO && sameCodec(stream->codecpar->codec_id, source.codec) &&
                av_cmp_q(stream->time_base, source.timeBase) == 0;
     }
 
@@ -563,8 +581,7 @@ struct Decoder {
     VideoFrame decode(const Request& req) {
         deadline = req.deadline;
         serving = req.id;
-        previewKeyPos = -1;  // (the stream position moved: the next preview seeks again)
-        previewLast = AV_NOPTS_VALUE;
+        forgetPreview();  // (the stream position moved: the next preview seeks again)
         if (!open(kStepThreads)) return {};
         VideoFrame out;
         if (fromStock(req, out)) {
@@ -757,13 +774,14 @@ struct Decoder {
         AVStream* stream = input.fmt->streams[source.stream];
         const AVIndexEntry* key = avformat_index_get_entry_from_timestamp(stream, req.anchor, AVSEEK_FLAG_BACKWARD);
         // (An entry that may only be where the index stops: seek, and look the keyframe up again after.)
-        const int64_t keyPos = key != nullptr && indexEntryTrusted(input.fmt, stream, key) ? key->pos : -1;
+        const bool mpeg = isMpegStream(input.fmt);
+        const int64_t keyPos = !mpeg && key != nullptr && indexEntryTrusted(input.fmt, stream, key) ? key->pos : -1;
         int64_t halfFrame = 0;
         if (stream->avg_frame_rate.num > 0 && stream->avg_frame_rate.den > 0) {
             halfFrame = av_rescale_q(1, av_inv_q(stream->avg_frame_rate), source.timeBase) / 2;
         }
         Picture picture;
-        const bool sameGop = keyPos >= 0 && keyPos == previewKeyPos && previewLast != AV_NOPTS_VALUE && !draining &&
+        const bool sameGop = (mpeg ? req.anchor == previewAnchor : keyPos >= 0 && keyPos == previewKeyPos) && previewLast != AV_NOPTS_VALUE && !draining &&
                              req.anchor >= previewLast - halfFrame;
         if (sameGop) {
             if (req.anchor <= previewLast + halfFrame || budget.count() == 0) {
@@ -771,8 +789,7 @@ struct Decoder {
                 return {};
             }
         } else {
-            previewKeyPos = -1;
-            previewLast = AV_NOPTS_VALUE;
+            forgetPreview();
             if (!seekMpegKeyframe(input.fmt, source.stream, req.anchor, [&] { return !interrupted(); }) &&
                 avformat_seek_file(input.fmt, source.stream, INT64_MIN, req.anchor, req.anchor, 0) < 0 &&
                 avformat_seek_file(input.fmt, source.stream, INT64_MIN, req.anchor, INT64_MAX, 0) < 0) return {};
@@ -789,7 +806,9 @@ struct Decoder {
                 av_frame_unref(frame);
                 return {};
             }
-            if (keyPos >= 0) {
+            if (mpeg) {
+                previewAnchor = req.anchor;
+            } else if (keyPos >= 0) {
                 previewKeyPos = keyPos;  // (-1 without an index: every request seeks)
             } else {
                 // The seek read this part of the file: the index may cover it now.
@@ -803,6 +822,7 @@ struct Decoder {
             Picture next = nextPicture();
             if (!next.first) {
                 previewKeyPos = -1;  // (the end, or a damaged picture: seek again next time)
+                previewAnchor = AV_NOPTS_VALUE;
                 break;
             }
             previewLast = next.timestamp();
