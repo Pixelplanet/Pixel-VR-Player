@@ -438,7 +438,7 @@ void engineCheck(const std::string& path, bool expectSoftwareNoHwOpen) {
         if (e.latestFrame(f) && f.serial != lastSerial) {
             lastSerial = f.serial;
             sumComb += combScoreOfNv12(f);
-            lastPts = f.pts;
+            lastPts = f.pts - e.ownClockStart();  // (a picture keeps the file's own clock, the position counts from the first)
             ++shown;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(4));
