@@ -1453,7 +1453,8 @@ private:
     // window for a picture slideshow or a "Play Folder" video playlist and feeds the thumbnails.
     void updateFilmstrip(int slot);
     void filmstripSelect(int slot, int item);     // a thumbnail selected: show that item (folder index)
-    void filmstripInput(int slot, XrInputState& in);  // press / release / drag on the strip
+    // Press / release / drag on the strip; `stick` = the push that is the strip's (FilmstripStick).
+    void filmstripInput(int slot, XrInputState& in, float stick);
     FilmstripRow filmstrip_;                      // the row of the strip on show (app/filmstrip.hpp)
     int filmstripSlot_ = -1;                      // which screen's folder it belongs to
     std::unordered_map<std::string, float> filmstripAspects_;  // picture shapes seen (key -> width / height)
@@ -1461,6 +1462,7 @@ private:
     bool filmstripMoved_ = false;                 // ... and moved (a drag, not a click)
     float filmstripPressX_ = 0.0f;
     float filmstripLastX_ = 0.0f;
+    FilmstripStick filmstripStick_;  // whether a stick push is the strip's or the video's
     int filmstripStickDir_ = 0;  // the stick's strip-scroll latch (one slide per push)
     std::chrono::steady_clock::time_point filmstripTickAt_{};  // the strip's last frame (its glide's time step)
     std::chrono::steady_clock::time_point filmstripAheadAt_{};  // when the items beyond the edges are asked for again

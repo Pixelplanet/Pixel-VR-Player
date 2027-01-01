@@ -2066,6 +2066,53 @@ static void testFilmstripAndSteps() {
           "fewer items than the strip holds: the whole folder shows, centred");
     few.dragBy(0.3f);
     check(near(few.itemX(2), 0.0f) && !few.awayFromCurrent(), "nothing to scroll then (no button)");
+
+    // The sticks and the strip: a push that starts on it moves the strip and never the video.
+    {
+        struct Pad {
+            FilmstripStick fs;
+            float lx = 0, ly = 0, rx = 0, ry = 0, x = 0, y = 0;
+            float go(bool on, float lx_, float ly_, float rx_, float ry_) {
+                lx = lx_, ly = ly_, rx = rx_, ry = ry_;
+                const bool right = rx * rx + ry * ry > lx * lx + ly * ly;  // (as XrContext combines them)
+                x = right ? rx : lx;
+                y = right ? ry : ly;
+                return fs.update(on, {lx, ly, rx, ry, x, y});
+            }
+            bool quiet() const { return lx == 0 && ly == 0 && rx == 0 && ry == 0 && x == 0 && y == 0; }
+        };
+        Pad p;
+        bool quiet = true;
+        float push = 0;
+        for (float v = 0.02f; v <= 1.0f; v += 0.02f) {
+            push = p.go(true, 0, 0, v, 0.1f * v);
+            if (v > 0.15f) quiet = quiet && p.quiet();
+        }
+        check(quiet && push > 0.9f, "right stick on the strip: the strip gets the push, no scrub at any point of it");
+        check(p.go(false, 0, 0, 0.9f, 0) == 0.0f && p.quiet(), "the laser leaves the strip, stick still held: still no scrub");
+        quiet = true;
+        for (float v = 0.9f; v > 0.1f; v -= 0.02f) { p.go(false, 0, 0, v, 0); quiet = quiet && p.quiet(); }
+        check(quiet, "nor while the stick is let go");
+        p.go(false, 0, 0, 0.0f, 0);
+        check(p.go(false, 0, 0, 0.5f, 0) == 0.0f && p.rx == 0.5f && p.x == 0.5f, "the next push off the strip scrubs again");
+        check(p.go(true, 0, 0, 0.8f, 0) == 0.0f && p.rx == 0.8f, "a scrub under way goes on when the laser crosses the strip");
+        Pad l;
+        push = l.go(true, -0.9f, 0.2f, 0, 0);
+        check(push < -0.8f && l.quiet(), "left stick on the strip: the strip moves, no 30 s skip, the screen stays");
+        check(l.go(false, -0.9f, 0, 0, 0) == 0.0f && l.quiet(), "and no skip when the laser leaves the strip");
+        Pad u;
+        push = u.go(true, 0, 0, 0.3f, 0.9f);
+        check(push == 0.0f && u.ry == 0.9f && u.y == 0.9f && u.rx == 0 && u.x == 0,
+              "up / down on the strip still moves the screen; its drift sideways does nothing");
+        push = u.go(true, 0, 0, 0.9f, 0.3f);
+        check(push == 0.9f && u.quiet(), "turned clearly sideways: the strip's from there");
+        Pad b;
+        b.go(false, 0, 0, 0.5f, 0);
+        push = b.go(true, 0.9f, 0, 0.5f, 0);
+        check(push == 0.9f && b.lx == 0 && b.rx == 0.5f, "both sticks: each is the strip's or the video's by itself");
+        Pad z;
+        check(z.go(true, 0, 0, 0.1f, -0.1f) == 0.0f && z.rx == 0.1f && z.ry == -0.1f, "a stick at rest is left alone");
+    }
     few.reset(0, S, G, W);
     few.range(0.0f, first, last);
     check(last < first && few.itemAtX(0.0f) == -1 && few.current() == -1, "an empty folder draws nothing");

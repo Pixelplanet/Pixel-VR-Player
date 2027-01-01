@@ -795,8 +795,8 @@ reaches down only to the dock's screen row.
   it again. A strip that was hidden meanwhile (dock dismissed, hub open) appears in its place without
   a glide.
 - **Interaction**: point at an item and pull the trigger (or press `A` on it) to show it. While the laser
-  rests on the strip the stick slides it about two cells per push (elsewhere the stick still steps
-  Prev/Next, as documented in 3.3). Pressing and dragging sideways with the trigger moves it with the
+  rests on the strip a stick push left / right slides it about two cells and does nothing else: no scrub, no
+  30 s skip, until the stick is back in the middle (`FilmstripStick`; elsewhere the stick works as in 3.3). Pressing and dragging sideways with the trigger moves it with the
   hand (no snapping to cells); a press that does not move counts as a selection on release. The strip
   takes the press before the screen grab / dock underneath it.
 - **Thumbnails (`ThumbnailCache`, same rules)**: local and vault items are requested normally; a

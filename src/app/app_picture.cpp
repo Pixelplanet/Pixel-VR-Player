@@ -1312,7 +1312,7 @@ void App::filmstripSelect(int slot, int item) {
 
 // The strip stays where the user puts it (also when the slideshow moves on); the round button at its
 // right end brings the current item back to the centre and follows it again.
-void App::filmstripInput(int slot, XrInputState& in) {
+void App::filmstripInput(int slot, XrInputState& in, float stick) {
     if (!renderer_.filmstripActive()) {
         filmstripStickDir_ = 0;
         filmstripPressed_ = false;
@@ -1327,14 +1327,11 @@ void App::filmstripInput(int slot, XrInputState& in) {
         filmstripStickDir_ = 0;
         return;
     }
-    // The stick slides the strip while the laser rests on it (the same stick still steps the pictures
-    // anywhere else: the documented Prev / Next control).
-    const int dir = std::fabs(in.thumbstickX) > 0.6f ? (in.thumbstickX > 0.0f ? 1 : -1) : 0;
+    // The stick slides the strip while the laser rests on it, and does nothing else then (FilmstripStick).
+    const int dir = std::fabs(stick) > 0.6f ? (stick > 0.0f ? 1 : -1) : 0;
     if (dir != 0 && filmstripStickDir_ == 0) {
         filmstrip_.nudge(static_cast<float>(dir) * 2.0f * VulkanRenderer::kFilmstripPitch);
-        in.thumbstickX = 0.0f;  // (no grab / zoom at the same time)
     }
-    if (dir != 0) in.thumbstickX = 0.0f;
     filmstripStickDir_ = dir;
 
     const float x = renderer_.filmstripPointerX();

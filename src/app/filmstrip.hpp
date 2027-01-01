@@ -178,4 +178,61 @@ private:
     }
 };
 
+// Whose the sticks are while the laser is on the strip. A push left / right that starts there slides the
+// strip and nothing else: no scrub (right stick), no 30 s skip (left stick), also when the laser leaves the
+// strip before the stick is back in the middle. Up / down still moves the screen. A push that started
+// elsewhere (a scrub under way, the laser only crossing the strip) goes on as it was and moves no strip.
+class FilmstripStick {
+public:
+    struct Sticks {
+        float& lx;
+        float& ly;
+        float& rx;
+        float& ry;
+        float& x;  // both combined: the values of the stick pushed further
+        float& y;
+    };
+
+    // Every frame. Takes what is the strip's out of the sticks; returns the push for the strip (0 = none).
+    float update(bool onStrip, const Sticks& s) {
+        const float l = take(left_, onStrip, s.lx, s.ly, s.x, s.y);
+        const float r = take(right_, onStrip, s.rx, s.ry, s.x, s.y);
+        if (!onStrip) return 0.0f;
+        return std::fabs(r) > std::fabs(l) ? r : l;
+    }
+
+private:
+    // Rest: in the middle. Begun: pushed on the strip, no clear direction yet. Strip: sideways, all the
+    // strip's. Screen: up / down, the screen's (its drift sideways is nobody's). Other: started elsewhere.
+    enum class Owner { Rest, Begun, Strip, Screen, Other };
+    Owner left_ = Owner::Rest;
+    Owner right_ = Owner::Rest;
+
+    static constexpr float kStart = 0.15f;    // where the scrub, the zoom and the distance begin
+    static constexpr float kDecide = 0.25f;   // far enough to tell the direction (App::stickAxis_)
+    static constexpr float kSideways = 0.6f;  // up / down first, now clearly sideways
+    static constexpr float kRest = 0.10f;     // the strip's push ends below it: no scrub from a slow release
+
+    static float take(Owner& o, bool onStrip, float& x, float& y, float& bothX, float& bothY) {
+        const float ax = std::fabs(x), ay = std::fabs(y), far = std::max(ax, ay);
+        if (far <= (o == Owner::Rest || o == Owner::Other ? kStart : kRest)) {
+            o = Owner::Rest;
+            return 0.0f;
+        }
+        if (o == Owner::Rest) o = onStrip ? Owner::Begun : Owner::Other;
+        if (o == Owner::Begun && far > kDecide) o = ax >= ay ? Owner::Strip : Owner::Screen;
+        if (o == Owner::Screen && ax >= kSideways && ax >= ay) o = Owner::Strip;
+        if (o == Owner::Other) return 0.0f;
+        const float push = o == Owner::Screen ? 0.0f : x;
+        const bool both = std::fabs(bothX - x) < 1e-4f && std::fabs(bothY - y) < 1e-4f;  // (it is the combined one)
+        if (both) bothX = 0.0f;
+        x = 0.0f;
+        if (o == Owner::Strip || (o == Owner::Begun && ax >= ay)) {
+            if (both) bothY = 0.0f;
+            y = 0.0f;
+        }
+        return push;
+    }
+};
+
 }  // namespace pixelvr

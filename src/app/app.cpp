@@ -14609,7 +14609,13 @@ int App::run() {
                                !actionMenu_.visible && !smbModal_.active;
             // The thumbnail filmstrip above the dock: presses / stick / laser drags on it are its own
             // (before the screen drag and the dock below), and a press selects that picture / video.
-            if (barOk && !wasHudDismissed) filmstripInput(selectedScreen_, in);
+            // (The sticks are sorted every frame: a push that began on the strip stays the strip's until the
+            // stick is back in the middle, wherever the laser is by then.)
+            const bool stripOk = barOk && !wasHudDismissed;
+            const float stripStick = filmstripStick_.update(
+                stripOk && renderer_.filmstripActive() && renderer_.pointerOnFilmstrip(),
+                {in.thumbstickLX, in.thumbstickLY, in.thumbstickRX, in.thumbstickRY, in.thumbstickX, in.thumbstickY});
+            if (stripOk) filmstripInput(selectedScreen_, in, stripStick);
             // Multi-screen: point at a screen and pull the trigger to select it; the
             // dock (including its screen row) then controls that screen.
             // Single-screen mode has no lock: trigger-drag on the video moves it (not a web page or the
