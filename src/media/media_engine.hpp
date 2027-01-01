@@ -164,7 +164,8 @@ public:
     double duration() const;  // seconds; 0 if unknown
     double frameRate() const;  // source frames per second; 0 if unknown (FS3D: per eye)
     // The video stream's first timestamp in seconds (MPEG-TS / camera .MTS often start ~1.4 s in);
-    // position() is the raw stream time, so frame numbers subtract this. 0 if unknown or audio only.
+    // Frame numbers count from here: the first picture's place in position()'s time (a few hundredths of a
+    // second in many files). 0 if unknown or audio only.
     double videoStartTime() const;
     // Frame-sequential 3D: -1 = detect (default), 0 = never, 1 = always (needs >= 40 fps); applies at
     // the next open(). frameSequential(): the open file is paired into SBS frames.
@@ -367,7 +368,8 @@ public:
     // the video and audio before it, so playback resumes at the target itself.
     void seek(double seconds);        // absolute, clamped to [0, duration]
     void seekRelative(double delta);  // relative to position() (a pending target counts)
-    // Current playback time in seconds. From seek() until the first frame at the
+    // Current playback time in seconds, from the file's first picture on, also when the file's own clock
+    // starts elsewhere (a TV recording). From seek() until the first frame at the
     // target is shown this is the target, so it never flicks back meanwhile.
     double position() const;
     // A seek has not shown its first frame at the target yet (the picture is still the old one).

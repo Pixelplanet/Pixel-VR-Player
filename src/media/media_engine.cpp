@@ -3,6 +3,7 @@
 #include "media/vault_avio.hpp"
 #include "media/cover_art.hpp"
 #include "media/decoder_policy.hpp"
+#include "media/file_clock.hpp"
 #include "media/folder_cover.hpp"
 #include "media/folder_scan.hpp"
 #include "media/dmabuf_copy.hpp"
@@ -1394,6 +1395,15 @@ struct MediaEngine::Impl {
     double duration = 0.0;
     double frameRate = 0.0;
     double videoStartTime = 0.0;  // the video stream's start_time in seconds (frame numbers count from it)
+    // Inside the engine every time is the file's own clock (packets, clocks, seek targets, subtitle cues).
+    // Outside, time counts from the first picture: the public functions translate (file_clock.hpp).
+    // 0 for ordinary files. Set by open() before the threads start.
+    std::atomic<double> fileStart{0.0};
+    double toFileClock(double seconds) const { return seconds + fileStart.load(std::memory_order_relaxed); }
+    double fromFileClock(double clock) const {
+        const double start = fileStart.load(std::memory_order_relaxed);
+        return start > 0.0 ? std::max(0.0, clock - start) : clock;  // (before the first picture the clock is 0)
+    }
     bool httpSource = false;  // http(s): FFmpeg reconnects; read errors are retried here too
     int readRetries = 0;
     AVRational timeBase{1, 1};
@@ -5734,7 +5744,9 @@ void MediaEngine::Impl::decodeLoop() {
             resume.missed = false;
             if (resumeTicks == AV_NOPTS_VALUE) {
                 const int64_t ts = static_cast<int64_t>(seekTo * AV_TIME_BASE);
-                if (avformat_seek_file(format, -1, INT64_MIN, ts, ts, 0) < 0) {
+                const auto wanted = [&] { return running.load() && seekTarget.load() < 0.0; };
+                if ((audioOnly || !seekMpegKeyframe(format, videoStream, av_rescale_q(ts, AV_TIME_BASE_Q, timeBase), wanted)) &&
+                    avformat_seek_file(format, -1, INT64_MIN, ts, ts, 0) < 0) {
                     avformat_seek_file(format, -1, INT64_MIN, ts, INT64_MAX, 0);
                 }
             } else {
@@ -5947,7 +5959,7 @@ void MediaEngine::Impl::decodeLoop() {
                 ptsSeen = true;
             }
         } else if (httpSource && !eofFlushed && readRetries < 6 && !atFileEnd &&
-                   (readResult != AVERROR_EOF || srcDuration <= 0.0 || masterClock.load() < srcDuration - 15.0)) {
+                   (readResult != AVERROR_EOF || srcDuration <= 0.0 || fromFileClock(masterClock.load()) < srcDuration - 15.0)) {
             // A dropped connection far from the end is not the end of the file:
             // re-seek the I/O layer to where it stopped (this clears its sticky
             // EOF/error flag and makes the HTTP layer open a fresh request).
@@ -6531,6 +6543,8 @@ static void prepareAudioSource(AudioSource& s, const NextTrackOptions& opts) {
     if (opts.maxDurationSec > 0.0 && (s.duration <= 0.0 || s.duration >= opts.maxDurationSec)) {
         return finish(NS::Declined, "long or of unknown length");
     }
+    // (A track with a clock of its own would need it translated in the middle of a change: opened plainly.)
+    if (fileClockStart(s.format) > 0.0) return finish(NS::Declined, "a clock of its own");
     if (s.abort.load()) return finish(NS::Failed, "cancelled");
     s.cardHasCover = buildAudioCard(s.format, s.card, s.tags, s.path, /*allowRemoteFallback=*/false, {}, &s.cover);
     s.audioFormatLine = formatAudioStreamLine(audioStreamFormatFromCodecpar(as->codecpar));
@@ -6708,11 +6722,15 @@ bool MediaEngine::open(const std::string& path, bool startPaused) {
         return false;
     }
 
+    impl_->fileStart.store(fileClockStart(impl_->format));
+    if (impl_->fileStart.load() > 0.0) {
+        PIXELVR_LOG_INFO("MediaEngine: the file's own clock starts at %.3f s: times count from its first picture", impl_->fileStart.load());
+    }
     impl_->chapters.clear();
     for (unsigned ci = 0; ci < impl_->format->nb_chapters; ++ci) {
         const AVChapter* ch = impl_->format->chapters[ci];
         Chapter c;
-        c.start = std::max(0.0, static_cast<double>(ch->start) * av_q2d(ch->time_base));
+        c.start = std::max(0.0, impl_->fromFileClock(static_cast<double>(ch->start) * av_q2d(ch->time_base)));
         if (const AVDictionaryEntry* t = av_dict_get(ch->metadata, "title", nullptr, 0)) c.title = t->value;
         // Many rips carry chapter marks without real names: empty, or the
         // chapter's own timecode ("00:33:20.415"), or just digits. Number those.
@@ -7501,6 +7519,7 @@ void MediaEngine::close() {
     impl_->width = impl_->height = 0;
     impl_->pixelAspect = 1.0f;
     impl_->duration = 0.0;
+    impl_->fileStart.store(0.0);
     impl_->eof.store(false);
     impl_->paused.store(false);
     impl_->decoderFailed.store(false);
@@ -7509,8 +7528,8 @@ void MediaEngine::close() {
 bool MediaEngine::prepareNext(const std::string& path, const NextTrackOptions& opts) {
 #ifdef PIXELVR_HAVE_PULSE
     if (!impl_ || !impl_->audioOnly || !impl_->audioEnabled || !impl_->running.load() || impl_->vaultIo ||
-        impl_->httpSource) {
-        return false;  // (an http track ends with the normal open: trySwapToNext)
+        impl_->httpSource || impl_->fileStart.load() > 0.0) {
+        return false;  // (an http track ends with the normal open: trySwapToNext; so does one with a clock of its own)
     }
     if (refusedForGapless(path)) return false;
     auto src = std::make_shared<AudioSource>();
@@ -7709,7 +7728,7 @@ bool MediaEngine::frameSequential() const { return impl_ && impl_->frameSeq; }
 double MediaEngine::frameRate() const {
     return impl_ ? (impl_->frameSeq ? impl_->frameRate / 2.0 : impl_->frameRate) : 0.0;  // FS3D: per eye
 }
-double MediaEngine::videoStartTime() const { return impl_ ? impl_->videoStartTime : 0.0; }
+double MediaEngine::videoStartTime() const { return impl_ ? impl_->fromFileClock(impl_->videoStartTime) : 0.0; }
 bool MediaEngine::eof() const { return impl_->eof.load() && !impl_->stepResumePending(); }
 
 void MediaEngine::setPaused(bool paused) {
@@ -7942,7 +7961,7 @@ bool MediaEngine::scrubPreview(double seconds, bool rest) {
     if (!impl_->scrubActive.load() || !impl_->running.load() || impl_->stepStatus == FrameStepStatus::Busy ||
         impl_->displayPos.load() >= 0.0) return false;
     if (impl_->duration > 0.0) seconds = std::min(seconds, impl_->duration);
-    seconds = std::max(seconds, 0.0);
+    seconds = impl_->toFileClock(std::max(seconds, 0.0));
     const double tb = av_q2d(impl_->timeBase);
     if (!(tb > 0.0)) return false;
     const int64_t anchor = static_cast<int64_t>(std::llround(seconds / tb));
@@ -8073,6 +8092,7 @@ void MediaEngine::seek(double seconds) {
         seconds = impl_->duration;
     }
     if (seconds < 0.0) seconds = 0.0;
+    seconds = impl_->toFileClock(seconds);
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         impl_->queueSeekLocked(seconds);
@@ -8097,12 +8117,12 @@ void MediaEngine::seekRelative(double delta) {
 double MediaEngine::position() const {
     if (!impl_) return 0.0;
     const double pending = impl_->displayPos.load();
-    if (pending >= 0.0) return pending;
+    if (pending >= 0.0) return impl_->fromFileClock(pending);
     if (impl_->paused.load()) {
         const double shown = impl_->shownPts.load();
-        if (std::isfinite(shown)) return shown;
+        if (std::isfinite(shown)) return impl_->fromFileClock(shown);
     }
-    return impl_->masterClock.load();
+    return impl_->fromFileClock(impl_->masterClock.load());
 }
 
 bool MediaEngine::seekPending() const {
@@ -8126,7 +8146,7 @@ double MediaEngine::heardPosition() const {
     const double master = impl_->masterClock.load();
     const double clock = impl_->playClock.now() + impl_->audioClockShift.load(std::memory_order_relaxed);
     const double base = std::fabs(clock - master) < 0.5 ? std::clamp(clock, master, master + 0.25) : master;
-    return base - skew;
+    return impl_->fromFileClock(base) - skew;
 }
 
 bool MediaEngine::trackChangeAudible() const {
@@ -8238,7 +8258,7 @@ void MediaEngine::setSubtitleStream(int index) {
         impl_->subtitleStream.store(index);
     }
     // What is on right now began before the switch, and the decode thread is a little ahead of the picture.
-    impl_->requestSubtitleCatchUp(position(), 2.0);
+    impl_->requestSubtitleCatchUp(impl_->toFileClock(position()), 2.0);
 }
 
 void MediaEngine::setSubtitleFrame(int width, int height) {
@@ -8252,6 +8272,7 @@ bool MediaEngine::subtitleAt(double seconds, std::string& out, bool evenIfDrawn)
     if (!impl_) return false;
     const int index = impl_->subtitleStream.load();
     if (index < 0) return false;
+    seconds = impl_->toFileClock(seconds);
     std::lock_guard<std::mutex> lock(impl_->subMutex);
     if (impl_->subText && !evenIfDrawn) return true;  // libass draws this track (subtitlePictureAt)
     auto add = [&](const Impl::SubCue& c) {
@@ -8276,6 +8297,7 @@ std::shared_ptr<const MediaEngine::SubtitlePicture> MediaEngine::subtitlePicture
     if (!impl_) return nullptr;
     const int index = impl_->subtitleStream.load();
     if (index < 0) return nullptr;
+    seconds = impl_->toFileClock(seconds);
     std::shared_ptr<SubtitleText> text;
     {
         std::lock_guard<std::mutex> lock(impl_->subMutex);

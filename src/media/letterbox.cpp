@@ -19,6 +19,7 @@ extern "C" {
 #include <libavformat/avformat.h>
 #include <libavutil/pixdesc.h>
 }
+#include "media/file_clock.hpp"
 #include "media/media_engine.hpp"
 #include "media/vault_avio.hpp"
 #include "net/remote_fs.hpp"
@@ -190,7 +191,7 @@ float LetterboxDetector::measure(const std::string& path, int* framesJudged, con
         for (double at : spots) {
             if (stopped()) break;
             if (dur > 20.0) {
-                av_seek_frame(fmt, -1, static_cast<int64_t>(at * dur * AV_TIME_BASE), AVSEEK_FLAG_BACKWARD);
+                av_seek_frame(fmt, -1, static_cast<int64_t>((at * dur + fileClockStart(fmt)) * AV_TIME_BASE), AVSEEK_FLAG_BACKWARD);
                 avcodec_flush_buffers(cc);
             } else if (at > 0.12) {
                 break;  // short clips: one look

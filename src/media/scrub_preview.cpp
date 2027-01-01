@@ -1,5 +1,7 @@
 #include "media/scrub_preview.hpp"
 
+#include "media/file_clock.hpp"
+
 #include "media/deinterlace.hpp"
 #include "media/hdr_tags.hpp"
 #include "media/media_engine.hpp"
@@ -71,6 +73,7 @@ struct Decoder {
     bool decodeAt(double seconds, int stereo, bool hdrOn, float hdrGain, std::vector<uint8_t>& out) {
         if (!fmt || !ctx) return false;
         const AVStream* st = fmt->streams[stream];
+        seconds += fileClockStart(fmt);
         const int64_t ts = (st->time_base.num > 0)
             ? static_cast<int64_t>(seconds / av_q2d(st->time_base))
             : static_cast<int64_t>(seconds * AV_TIME_BASE);

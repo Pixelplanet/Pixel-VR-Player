@@ -1,4 +1,5 @@
 #include "media/frame_step.hpp"
+#include "media/file_clock.hpp"
 
 #include "media/deinterlace.hpp"
 #include "media/keyframe_feed.hpp"
@@ -302,8 +303,17 @@ struct Decoder {
         const auto interrupt = [](void* opaque) -> int { return static_cast<Decoder*>(opaque)->interrupted(); };
         // Read container headers only. Stream-info probing can pick a decoder from the global registry.
         if (!packet || !frame || !input.open(source.path, interrupt, this) || !input.fmt->pb ||
-            !(input.fmt->pb->seekable & AVIO_SEEKABLE_NORMAL) ||
-            source.stream >= static_cast<int>(input.fmt->nb_streams)) return false;
+            !(input.fmt->pb->seekable & AVIO_SEEKABLE_NORMAL)) return false;
+        // (A DVD's program stream has no header: its streams turn up with their first packets, in the order
+        // the player's own reader met them. Every use seeks first, so nothing read here is missed.)
+        for (int k = 0; k < 2000 && isMpegStream(input.fmt) && !interrupted() &&
+                        (source.stream >= static_cast<int>(input.fmt->nb_streams) ||
+                         input.fmt->streams[source.stream]->codecpar->codec_id != source.codec); ++k) {
+            const int rc = av_read_frame(input.fmt, packet);
+            av_packet_unref(packet);
+            if (rc < 0) break;
+        }
+        if (source.stream >= static_cast<int>(input.fmt->nb_streams)) return false;
         for (unsigned i = 0; i < input.fmt->nb_streams; ++i) {
             if (static_cast<int>(i) != source.stream) input.fmt->streams[i]->discard = AVDISCARD_ALL;
         }
@@ -763,7 +773,8 @@ struct Decoder {
         } else {
             previewKeyPos = -1;
             previewLast = AV_NOPTS_VALUE;
-            if (avformat_seek_file(input.fmt, source.stream, INT64_MIN, req.anchor, req.anchor, 0) < 0 &&
+            if (!seekMpegKeyframe(input.fmt, source.stream, req.anchor, [&] { return !interrupted(); }) &&
+                avformat_seek_file(input.fmt, source.stream, INT64_MIN, req.anchor, req.anchor, 0) < 0 &&
                 avformat_seek_file(input.fmt, source.stream, INT64_MIN, req.anchor, INT64_MAX, 0) < 0) return {};
             avcodec_flush_buffers(codec);
             deinterlacer.jump();

@@ -40,6 +40,7 @@ extern "C" {
 #include <libswscale/swscale.h>
 }
 #include "media/cover_art.hpp"
+#include "media/file_clock.hpp"
 #include "media/hdr_tags.hpp"
 #include "media/media_engine.hpp"
 #include "media/stereo_detect.hpp"
@@ -987,7 +988,8 @@ bool ThumbnailCache::extractThumbnailAndMeta(const std::string& videoPath,
     // when the file's index reaches that far: without one (an mkv without cues) FFmpeg reads its way
     // there, ~10% of the file; the first keyframe is taken instead. (Matroska loads its cues on the first
     // seek: a seek to the start, cheap either way, tells.)
-    const double seekSec = std::clamp(outMeta.durationSec * 0.10, 3.0, 30.0);
+    // (In the file's own clock: a TV recording's starts anywhere.)
+    const double seekSec = std::clamp(outMeta.durationSec * 0.10, 3.0, 30.0) + fileClockStart(fmt);
     auto indexReaches = [&](double sec) {
         const int n = avformat_index_get_entries_count(st);
         const AVIndexEntry* last = n > 0 ? avformat_index_get_entry(st, n - 1) : nullptr;

@@ -505,6 +505,8 @@ if(PIXELVR_BUILD_TOOLS)
         target_link_libraries(frame_step_test PRIVATE pixelvr_core)
         add_executable(pause_clock_test tools/pause_clock_test.cpp)
         target_link_libraries(pause_clock_test PRIVATE pixelvr_core)
+        add_executable(file_clock_test tools/file_clock_test.cpp)
+        target_link_libraries(file_clock_test PRIVATE pixelvr_core)
         # The deinterlacer's row loops against the plain version, bit for bit.
         add_executable(deinterlace_exact_test tools/deinterlace_exact_test.cpp)
         target_link_libraries(deinterlace_exact_test PRIVATE pixelvr_core)
