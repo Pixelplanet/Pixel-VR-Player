@@ -186,7 +186,8 @@ void realFile(const std::string& file, const std::string& name) {
     check(media.position() < 1.0, name + ": starts at 0", num(media.position()) + " of " + num(media.duration()));
     media.setPaused(true);
     for (const double part : {0.5, 0.11, 0.93, 0.34, 0.0, 0.71}) {
-        const double to = part * media.duration();
+        // (The sound may begin before the picture: a skip to 0 shows the first picture there is.)
+        const double to = std::max(part * media.duration(), media.videoStartTime());
         const auto t0 = Clock::now();
         media.seek(to);
         loop.run(6, [&] { return !media.seekPending(); });

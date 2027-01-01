@@ -52,7 +52,7 @@ bool seekMpegKeyframe(AVFormatContext* fmt, int stream, int64_t target, const Wa
     const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
     int64_t found = -1;
     bool stop = false;
-    for (const int64_t back : {second, 3 * second, 8 * second}) {  // (TV: half a second to two from key to key)
+    for (const int64_t back : {second, 3 * second, 8 * second, 20 * second}) {  // (TV: half a second to two from key to key; some capture boxes: 10 and more)
         const int64_t from = av_sat_sub64(target, back);
         const bool fromStart = first != INT64_MIN && from <= first;
         if (fromStart ? avformat_seek_file(fmt, -1, 0, 0, INT64_MAX, AVSEEK_FLAG_BYTE) < 0
