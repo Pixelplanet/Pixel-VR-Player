@@ -1240,6 +1240,32 @@ bool XrContext::pollEvents(bool& exitRequested) {
     return true;
 }
 
+void XrContext::leaveSession() {
+    if (session_ == XR_NULL_HANDLE || !sessionRunning_) return;
+    if (sessionState_ != XR_SESSION_STATE_FOCUSED && sessionState_ != XR_SESSION_STATE_VISIBLE) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    bool asked = false, over = false;
+    while (sessionRunning_ && !over && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(1)) {
+        XrFrameWaitInfo waitInfo{XR_TYPE_FRAME_WAIT_INFO};
+        XrFrameState frameState{XR_TYPE_FRAME_STATE};
+        XrFrameBeginInfo beginInfo{XR_TYPE_FRAME_BEGIN_INFO};
+        if (XR_FAILED(xrWaitFrame(session_, &waitInfo, &frameState)) || XR_FAILED(xrBeginFrame(session_, &beginInfo))) break;
+        XrFrameEndInfo endInfo{XR_TYPE_FRAME_END_INFO};
+        endInfo.displayTime = frameState.predictedDisplayTime;
+        endInfo.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+        if (XR_FAILED(xrEndFrame(session_, &endInfo))) break;  // (no layers: nothing of the player is shown)
+        if (!asked) {
+            asked = true;
+            if (XR_FAILED(xrRequestExitSession(session_))) break;
+        }
+        pollEvents(over);  // (STOPPING ends the session there)
+    }
+    PIXELVR_LOG_INFO("Left the headset in %d ms%s",
+                     static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                          std::chrono::steady_clock::now() - t0).count()),
+                     sessionRunning_ ? " (the session did not end)" : "");
+}
+
 void XrContext::refreshVisibilityMasks() {
     if (!visibilityMaskEnabled_ || pfnGetVisibilityMask_ == nullptr || session_ == XR_NULL_HANDLE) return;
     for (uint32_t i = 0; i < visibilityMasks_.size(); ++i) {

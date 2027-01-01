@@ -709,6 +709,12 @@ inline bool downloadJobHasButton(const VulkanRenderer::DownloadItem& it, int whi
     return it.state == 0 || it.state == 1;
 }
 // The expand arrow of a folder row: the icon well at its left end.
+// The list's scrollbar, its hit area (beside the cards) and how long its thumb is.
+constexpr float kDlScrollCx = 0.880f, kDlScrollCy = -0.030f, kDlScrollHalfH = 0.345f;
+inline UiRect dlScrollHit() { return {kDlScrollCx, kDlScrollCy, 0.024f, kDlScrollHalfH + 0.010f}; }
+inline float dlScrollThumbHalfH(int maxFirst, int total) {  // (as drawScrollbar draws it)
+    return kDlScrollHalfH * std::clamp(static_cast<float>(total - maxFirst) / static_cast<float>(std::max(1, total)), 0.12f, 0.90f);
+}
 inline UiRect downloadArrow(float cy) { return {-0.36f, cy, 0.060f, 0.048f}; }
 constexpr float kDownloadsFooterY = -0.44f;
 // The rail's top row: the headset mark, the PIXEL VR name (it grows with the text size up to its room)
@@ -4314,6 +4320,40 @@ void VulkanRenderer::scrollDownloads(int delta) {
     downloadsFirst_ = std::clamp(downloadsFirst_ + delta, 0, downloadMaxFirst());
 }
 
+float VulkanRenderer::downloadsScrollPos() const {
+    const int maxFirst = downloadMaxFirst();
+    return maxFirst > 0 ? std::clamp(static_cast<float>(downloadsFirst_) / static_cast<float>(maxFirst), 0.0f, 1.0f) : 0.0f;
+}
+
+bool VulkanRenderer::downloadsScrollbarPointer(float& frac) const {
+    if (!downloadsScrollYValid_) return false;
+    // (Along the way of the thumb's middle, so the thumb stays under the laser.)
+    const float travel = hub::kDlScrollHalfH - hub::dlScrollThumbHalfH(downloadMaxFirst(), downloadsShownCount());
+    frac = (hub::kDlScrollCy + travel - downloadsScrollY_) / (2.0f * travel);
+    return true;
+}
+
+bool VulkanRenderer::downloadsScrollbarOnThumb() const {
+    if (!downloadsScrollHovered_) return false;
+    const float half = hub::dlScrollThumbHalfH(downloadMaxFirst(), downloadsShownCount());
+    const float cy = hub::kDlScrollCy + (hub::kDlScrollHalfH - half) * (1.0f - 2.0f * downloadsScrollPos());
+    return std::fabs(downloadsScrollY_ - cy) <= half;
+}
+
+void VulkanRenderer::scrollDownloadsTo(float frac) {
+    const int maxFirst = downloadMaxFirst();
+    downloadsFirst_ = std::clamp(static_cast<int>(std::lround(std::clamp(frac, 0.0f, 1.0f) * static_cast<float>(maxFirst))), 0, maxFirst);
+}
+
+bool VulkanRenderer::downloadsVisibleRows(int& first, int& last) const {
+    std::vector<DownloadRowVis> rows;
+    downloadRowsShown(rows);
+    if (rows.empty()) return false;
+    first = rows.front().row;
+    last = rows.back().row;
+    return true;
+}
+
 void VulkanRenderer::setDownloadsFocus(int row) {
     if (row == downloadsFocus_) return;  // (the list is only scrolled when the focus moves)
     downloadsFocus_ = row;
@@ -4366,7 +4406,7 @@ bool VulkanRenderer::laserOnPanelTarget() const {
            browserCrumbHovered_ >= 0 || settingsCrumbHovered_ >= 0 || hubCloseHovered_ ||
            settingsPagerHovered_ >= 0 || settingsHeaderHovered_ || settingsHovered_ >= 0 ||
            colorPickerZone_ >= 0 || downloadsHovered_ >= 0 || downloadsBtnHovered_ >= 0 ||
-           downloadsArrowHovered_ >= 0 ||
+           downloadsArrowHovered_ >= 0 || downloadsScrollHovered_ ||
            actionMenuBtnHovered_ >= 0 || keyboardKeyHovered_ >= 0;
 }
 
@@ -4574,6 +4614,9 @@ void VulkanRenderer::updatePointer() {
     browserPageBtnHovered_ = -1;
     browserScrollHovered_ = false;
     browserScrollFracValid_ = false;
+    downloadsScrollHovered_ = false;
+    downloadsListPointed_ = false;
+    downloadsScrollYValid_ = false;
     browserCrumbHovered_ = -1;
     settingsCrumbHovered_ = -1;
     hubCloseHovered_ = false;
@@ -4894,6 +4937,10 @@ void VulkanRenderer::updatePointer() {
                 browserScrollFrac_ = (hub::kBrowserScrollCy + hub::kBrowserScrollHalfH - hyy) / (2.0f * hub::kBrowserScrollHalfH);
                 browserScrollFracValid_ = true;
             }
+            if (downloadsVisible_ && !settingsVisible_) {  // (likewise for the Downloads list)
+                downloadsScrollY_ = hyy;
+                downloadsScrollYValid_ = true;
+            }
 
             // Left navigation rail
             if (hx <= kRailRight) {
@@ -5005,6 +5052,12 @@ void VulkanRenderer::updatePointer() {
                     }
                 }
             } else if (downloadsVisible_) {
+                downloadsListPointed_ = hyy <= hub::kDlListTop + hub::kHitPad && hyy >= hub::kDlListBottom - hub::kHitPad;
+                // The scrollbar (before the rows: its band touches the cards' right edge).
+                if (hub::dlScrollHit().contains(hx, hyy) && downloadMaxFirst() > 0) {
+                    downloadsScrollHovered_ = true;
+                    break;
+                }
                 if (!downloadsButtons_.empty() &&
                     std::fabs(hyy - hub::kDownloadsFooterY) <= kDlBtnH * 0.5f + hub::kHitPad) {
                     std::vector<float> cx, halfW;
@@ -15127,8 +15180,14 @@ void VulkanRenderer::recordView(uint32_t viewIndex, uint32_t imageIndex,
             downloadsFirst_ = std::clamp(downloadsFirst_, 0, downloadMaxFirst());
             std::vector<DownloadRowVis> visRows;
             downloadRowsShown(visRows);
-            drawScrollbar(vpPanel, 0.880f, -0.030f, 0.0035f, 0.345f, downloadsFirst_,
-                          static_cast<int>(visRows.size()), downloadsShownCount());
+            // (Its thumb's length goes by the last page, so it stays the same while scrolling past job
+            // cards and file rows, which are not equally high.)
+            if (const int maxFirst = downloadMaxFirst(); maxFirst > 0) {
+                const int total = downloadsShownCount();
+                drawScrollbar(vpPanel, hub::kDlScrollCx, hub::kDlScrollCy,
+                              downloadsScrollHovered_ || downloadsScrollDragged_ ? 0.006f : 0.0035f, hub::kDlScrollHalfH,
+                              downloadsFirst_, total - maxFirst, total);
+            }
             // Which per-job buttons a job shows: 0 = pause/resume or Play (Retry only when the job
             // can be retried), 1 = X. Shared with the laser's hit-test (hub::downloadJobHasButton).
             auto jobHasButton = [](const DownloadItem& it, int which) {

@@ -193,7 +193,9 @@ the download button on their pages. For a share, point at a file or folder on a 
 **Y** and choose **Download** or **Download Folder**. The **Downloads** tab in the main menu shows how far everything is.
 
 - **Open a folder with its arrow** to see each file with its own bar.
-- **Pause, resume or stop** the whole download or single files while the others go on.
+- **Pause, resume or stop** the whole download or single files while the others go on, with the buttons on their lines or with
+  **Y**. A file you resume comes right after the one that is running.
+- **Long lists:** point at the list and push the stick up or down to scroll, or grab the bar on the right with the trigger.
 - **Play a finished file** while the rest of its folder is still loading.
 - **Stop asks** what to do with the files that are already finished: **Keep Files** or **Delete Files**.
 - **Open Folder** takes you to the files. **Retry** and **Fetch Missing Files** help after an error.

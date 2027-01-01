@@ -166,6 +166,10 @@ public:
     // Quit: the running download stops at once (a paused one too) and its partial file goes; the
     // queue is dropped. Called before the XR / Vulkan teardown, so the player never waits for one.
     void shutdownDownloads();
+    // The same without the wait: the queue goes and the running download is told to stop. Its thread
+    // removes the partial file (a second or so for a big one) while the frames go on; once
+    // downloadActive() is false, shutdownDownloads() returns at once.
+    void beginShutdownDownloads();
     // `path` must not be played or opened now: a running or queued download writes it, or it is in
     // the vault's download folder (a plain copy waiting to be encrypted).
     // (A finished file inside a folder that is still downloading is not one: it has its real name.)
@@ -324,6 +328,9 @@ public:
         // This run wrote its .part: a resume may continue it (a part left by an earlier run may hold
         // another file's bytes), and a stop removes it whatever the row's state says now.
         bool wrotePart = false;
+        // Resumed on its own row: it is fetched as soon as the running file is done (several: in the
+        // order they were resumed). 0: in the list's order. Cleared when it starts.
+        uint64_t resumeTurn = 0;
     };
     enum : int {
         kFileWaiting = 0,   // not started (passed over while paused or stopped)
@@ -333,6 +340,8 @@ public:
         kFileStopped = 4,   // passed over; its unfinished part went (Resume brings it back)
         kFileFailed = 5,
     };
+    // The file a folder download fetches next (index; -1: none waits): one resumed on its row first.
+    static int nextWaitingFile(const std::vector<DownloadFile>& files);
     // Recent download jobs (for the downloads window), oldest first.
     struct DownloadJob {
         std::string name;
@@ -410,6 +419,12 @@ public:
     void stopFile(int file);
     // Resumes every paused file of the running folder download ("Finish Downloads, Then Close").
     void resumePausedFiles();
+    // The running download goes on, whatever held it: paused as a whole, or only paused files left.
+    void resumeDownload();
+    // A Pause / Resume button for the whole running download: resumes it when it is held, else pauses it.
+    void pauseOrResumeDownload();
+    // The running download stands still until it is resumed (see resumeDownload()).
+    bool downloadHeld() const;
     // The running download's job index (-1: none), and how many files its run has finished.
     int activeDownloadJob() const { return dlActive_.load() ? dlActiveJob_ : -1; }
     int runFilesDone() const { return dlRunFilesDone_.load(); }
@@ -458,6 +473,7 @@ private:
     // The running download was stopped because its share moved into / out of the vault (poll() then
     // says so once and removes its file).
     bool dlVaultSwitched_ = false;
+    bool dlShutdown_ = false;  // the running download was told to stop because the player closes
     std::atomic<bool> dlQuiet_{false};  // the running download is private (read by its thread)
     void wipeVaultIncoming(const std::string& droppedPath);
     // A finished download from a vault share: encrypted from the hidden download folder into the vault.
@@ -590,7 +606,8 @@ private:
     // The running folder download's file list: written by its thread under dlFilesMutex_ (poll()
     // copies it into the job when dlFilesSerial_ moves, so the frame thread never reads it live).
     // dlCurIndex_ is the file being transferred (-1: none); its .part is dlCurFile_ as above.
-    std::mutex dlFilesMutex_;
+    mutable std::mutex dlFilesMutex_;
+    uint64_t dlResumeTurn_ = 0;  // the last turn given to a resumed file (under dlFilesMutex_)
     std::vector<DownloadFile> dlFiles_;
     std::atomic<unsigned> dlFilesSerial_{0};
     std::atomic<int> dlCurIndex_{-1};

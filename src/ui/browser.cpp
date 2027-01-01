@@ -1567,9 +1567,10 @@ static std::string systemPressure() {
     return out;
 }
 
-void Browser::shutdownDownloads() {
+void Browser::beginShutdownDownloads() {
     dlQueue_.clear();
-    if (dlActive_.load()) {
+    if (dlActive_.load() && !dlShutdown_) {
+        dlShutdown_ = true;  // (told once: shutdownDownloads() comes after this)
         // A paused one too: SIGCONT first (a stopped child must never be left behind), then the
         // kill. The thread removes the partial file (dlStopped_); a folder starts no further file.
         dlPaused_.store(false);  // (a folder thread waiting in its pause loop goes on to the abort)
@@ -1586,8 +1587,13 @@ void Browser::shutdownDownloads() {
         }
         PIXELVR_LOG_INFO("Download stopped at shutdown (%s)", systemPressure().c_str());
     }
+}
+
+void Browser::shutdownDownloads() {
+    beginShutdownDownloads();
     if (dlThread_.joinable()) dlThread_.join();
     dlActive_.store(false);
+    dlShutdown_ = false;
 }
 
 void Browser::retargetBookmarks(const std::string& from, const std::string& to) {
@@ -2860,11 +2866,18 @@ void Browser::startDownloadFolder(const std::string& uri,
             // The half-loaded files always go: every .part this run wrote, whatever its row's state
             // says now (a resumed file waits with its part still on disk). A part an earlier run left
             // is not this download's to remove.
-            std::lock_guard<std::mutex> lk(dlFilesMutex_);
-            for (const DownloadFile& f : dlFiles_) {
-                if (!f.wrotePart) continue;
+            // (Removed without the lock: gigabytes take a second or more, and the frames ask for this
+            // list meanwhile. Only this thread adds files or writes parts.)
+            std::vector<std::string> parts;
+            {
+                std::lock_guard<std::mutex> lk(dlFilesMutex_);
+                for (const DownloadFile& f : dlFiles_) {
+                    if (f.wrotePart) parts.push_back(destDir + "/" + f.rel + ".part");
+                }
+            }
+            for (const std::string& p : parts) {
                 std::error_code rec;
-                std::filesystem::remove(destDir + "/" + f.rel + ".part", rec);
+                std::filesystem::remove(p, rec);
             }
         };
         auto removeEmptyMadeDirs = [&]() {
@@ -2940,19 +2953,21 @@ void Browser::startDownloadFolder(const std::string& uri,
             for (const std::string& d : walkDirs) {
                 ensureDir(destDir + "/" + d);  // a folder on the server comes too, even an empty one
             }
-            int n = 0;
-            {
+            auto fileWaits = [&] {
                 std::lock_guard<std::mutex> lk(dlFilesMutex_);
-                n = static_cast<int>(dlFiles_.size());
-            }
+                return nextWaitingFile(dlFiles_) >= 0;
+            };
             bool aborted = false;
             for (;;) {
-                for (int i = 0; i < n && !aborted && ok; ++i) {
+                // One file after the other, chosen anew each time: a file resumed on its row comes
+                // right after the running one, not in another pass at the very end. Every turn leaves
+                // its file done, failed, paused or stopped (or ends the run).
+                while (ok) {
                     if (dlAbort_.load()) {
                         aborted = true;
                         break;
                     }
-                    if (fileState(i) != kFileWaiting) continue;  // done, failed, paused or stopped: passed over
+                    if (!fileWaits()) break;
                     while (!dlAbort_.load() && dlPaused_.load()) {  // the whole folder paused, as before
                         std::this_thread::sleep_for(std::chrono::milliseconds(10));
                     }
@@ -2961,11 +2976,14 @@ void Browser::startDownloadFolder(const std::string& uri,
                         break;
                     }
                     DownloadFile f;
+                    int i = -1;
                     {
                         std::lock_guard<std::mutex> lk(dlFilesMutex_);
+                        i = nextWaitingFile(dlFiles_);
+                        if (i < 0) break;  // paused / stopped meanwhile
                         f = dlFiles_[static_cast<std::size_t>(i)];
-                        if (f.state != kFileWaiting) continue;  // paused / stopped meanwhile
                         dlFiles_[static_cast<std::size_t>(i)].state = kFileActive;  // (the rows see it)
+                        dlFiles_[static_cast<std::size_t>(i)].resumeTurn = 0;
                         f.state = kFileActive;
                         dlCurIndex_.store(i);
                         dlCurCmd_.store(0);
@@ -3184,7 +3202,9 @@ void Browser::startDownloadFolder(const std::string& uri,
                     const auto it = rowOf.find(relOf(src));
                     if (it != rowOf.end()) {
                         const int st = fileState(it->second);
-                        if (st == kFilePaused || st == kFileStopped) return;  // passed over
+                        // (A file paused while the folder was being read is fetched: its row is gone
+                        // with the failed listing, nobody could resume it.)
+                        if (st == kFileStopped) return;  // passed over
                         dlCurIndex_.store(it->second);
                         setFileState(it->second, kFileActive);
                     }
@@ -3495,11 +3515,18 @@ void Browser::downloadRemoteFolder(const std::string& uri, const std::string& de
         // The half-loaded files always go: every .part this run wrote, whatever its row's state says
         // now (a resumed file waits with its part still on disk). A part an earlier run left is not
         // this download's to remove.
-        std::lock_guard<std::mutex> lk(dlFilesMutex_);
-        for (const DownloadFile& f : dlFiles_) {
-            if (!f.wrotePart) continue;
+        // (Removed without the lock: gigabytes take a second or more, and the frames ask for this
+        // list meanwhile. Only this thread adds files or writes parts.)
+        std::vector<std::string> parts;
+        {
+            std::lock_guard<std::mutex> lk(dlFilesMutex_);
+            for (const DownloadFile& f : dlFiles_) {
+                if (f.wrotePart) parts.push_back(destDir + "/" + f.rel + ".part");
+            }
+        }
+        for (const std::string& p : parts) {
             std::error_code rec;
-            fs::remove(destDir + "/" + f.rel + ".part", rec);
+            fs::remove(p, rec);
         }
     };
     auto removeEmptyMadeDirs = [&]() {
@@ -3614,20 +3641,22 @@ void Browser::downloadRemoteFolder(const std::string& uri, const std::string& de
         for (const std::string& d : walkDirs) {
             ensureDir(destDir + "/" + d);  // a folder on the server comes too, even an empty one
         }
-        int n = 0;
-        {
+        auto fileWaits = [&] {
             std::lock_guard<std::mutex> lk(dlFilesMutex_);
-            n = static_cast<int>(dlFiles_.size());
-        }
+            return nextWaitingFile(dlFiles_) >= 0;
+        };
         bool aborted = false;
         for (;;) {
-            for (int i = 0; i < n && !aborted && ok; ++i) {
+            // One file after the other, chosen anew each time: a file resumed on its row comes
+            // right after the running one, not in another pass at the very end. Every turn leaves
+            // its file done, failed, paused or stopped (or ends the run).
+            while (ok) {
                 if (dlAbort_.load()) {
                     aborted = true;
                     break;
                 }
-                if (fileState(i) != kFileWaiting) continue;
-                while (!dlAbort_.load() && dlPaused_.load()) {
+                if (!fileWaits()) break;
+                while (!dlAbort_.load() && dlPaused_.load()) {  // the whole folder paused, as before
                     std::this_thread::sleep_for(std::chrono::milliseconds(10));
                 }
                 if (dlAbort_.load()) {
@@ -3635,11 +3664,14 @@ void Browser::downloadRemoteFolder(const std::string& uri, const std::string& de
                     break;
                 }
                 DownloadFile f;
+                int i = -1;
                 {
                     std::lock_guard<std::mutex> lk(dlFilesMutex_);
+                    i = nextWaitingFile(dlFiles_);
+                    if (i < 0) break;  // paused / stopped meanwhile
                     f = dlFiles_[static_cast<std::size_t>(i)];
-                    if (f.state != kFileWaiting) continue;
                     dlFiles_[static_cast<std::size_t>(i)].state = kFileActive;  // (the rows see it)
+                    dlFiles_[static_cast<std::size_t>(i)].resumeTurn = 0;
                     f.state = kFileActive;
                     dlCurIndex_.store(i);
                     dlCurCmd_.store(0);
@@ -3828,7 +3860,7 @@ void Browser::downloadRemoteFolder(const std::string& uri, const std::string& de
                         const auto it = rowOf.find(relOf(s));
                         if (it != rowOf.end()) {
                             const int st = fileState(it->second);
-                            if (st == kFilePaused || st == kFileStopped) {
+                            if (st == kFileStopped) {  // (a paused one is fetched, as over SMB)
                                 if (!ok || dlAbort_.load()) return;
                                 continue;
                             }
@@ -3887,6 +3919,46 @@ void Browser::togglePause() {
     if (!p) resumePausedFiles();  // "Resume All": the files paused on their own rows go on too
 }
 
+int Browser::nextWaitingFile(const std::vector<DownloadFile>& files) {
+    int best = -1;
+    for (int i = 0; i < static_cast<int>(files.size()); ++i) {
+        const DownloadFile& f = files[static_cast<std::size_t>(i)];
+        if (f.state != kFileWaiting) continue;
+        if (best < 0) {
+            best = i;
+            continue;
+        }
+        const uint64_t turn = files[static_cast<std::size_t>(best)].resumeTurn;
+        if (f.resumeTurn != 0 && (turn == 0 || f.resumeTurn < turn)) best = i;
+    }
+    return best;
+}
+
+bool Browser::downloadHeld() const {
+    if (!dlActive_.load()) return false;
+    if (dlPaused_.load()) return true;
+    std::lock_guard<std::mutex> lk(dlFilesMutex_);
+    if (dlListing_) return false;  // (more files are still coming)
+    bool paused = false;
+    for (const DownloadFile& f : dlFiles_) {
+        if (f.state == kFileWaiting || f.state == kFileActive) return false;
+        paused = paused || f.state == kFilePaused;
+    }
+    return paused;
+}
+
+void Browser::resumeDownload() {
+    if (!dlActive_.load()) return;
+    if (dlPaused_.load()) togglePause();  // (the files paused on their own rows go on too)
+    else resumePausedFiles();
+}
+
+void Browser::pauseOrResumeDownload() {
+    if (!dlActive_.load()) return;
+    if (downloadHeld()) resumeDownload();
+    else togglePause();
+}
+
 void Browser::stopDownload(int mode) {
     dlStopMode_.store(mode);
     dlAbort_.store(true);
@@ -3925,6 +3997,7 @@ void Browser::resumeFile(int file) {
         DownloadFile& f = dlFiles_[static_cast<std::size_t>(file)];
         if (f.state == kFilePaused || f.state == kFileStopped) {
             f.state = kFileWaiting;  // (a stopped file comes back; its part went, so it starts over)
+            f.resumeTurn = ++dlResumeTurn_;  // next, once the running file is done
             bump = true;
         }
     }
@@ -3961,7 +4034,8 @@ void Browser::resumePausedFiles() {
         std::lock_guard<std::mutex> lk(dlFilesMutex_);
         for (DownloadFile& f : dlFiles_) {
             if (f.state == kFilePaused) {
-                f.state = kFileWaiting;
+                f.state = kFileWaiting;  // (all of them at once: in the list's order)
+                f.resumeTurn = 0;
                 bump = true;
             }
         }

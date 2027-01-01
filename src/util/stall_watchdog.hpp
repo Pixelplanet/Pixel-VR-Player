@@ -23,7 +23,9 @@
 #include <pthread.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <mutex>
 #include <thread>
 
 namespace pixelvr {
@@ -45,7 +47,9 @@ public:
     // thread whose stack a stall dumps (the first beat() records it). No-op when already running.
     void start() { start(Options{}); }  // (the defaults)
     void start(Options opt);
-    void stop();  // stops the thread (it is only this class's; the frame loop goes on)
+    // Stops the thread (it is only this class's; the frame loop goes on). Wakes it out of its pause
+    // between two looks, so this returns at once.
+    void stop();
 
     // The frame loop's heartbeat: once a frame. One relaxed increment (plus, once, the thread's own id).
     void beat();
@@ -70,6 +74,8 @@ private:
     std::atomic<uint64_t> stallCount_{0};
     std::atomic<bool> haveThread_{false};
     pthread_t frameThread_{};  // written by the frame thread before haveThread_ is set
+    std::mutex wakeMutex_;  // (only for stop() and the pause between two looks; beat() never takes it)
+    std::condition_variable wake_;
     std::thread thread_;
 };
 

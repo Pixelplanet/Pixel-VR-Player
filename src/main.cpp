@@ -622,6 +622,15 @@ int main(int argc, char** argv) {
     // The 2D-to-3D model shipped next to the binary, unless the user has their own.
     if (pixelvr::depth3dUseShippedModel()) PIXELVR_LOG_INFO("2D3D: using the shipped depth model");
 #endif
+    // (Destroyed after the app: says in the log how long taking everything down took.)
+    struct CloseTimer {
+        std::chrono::steady_clock::time_point t0{};
+        ~CloseTimer() {
+            if (t0.time_since_epoch().count() == 0) return;
+            PIXELVR_LOG_INFO("Closed: %d ms after shutting down", static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                                                      std::chrono::steady_clock::now() - t0).count()));
+        }
+    } closeTimer;
     pixelvr::App app;
     g_app = &app;
     if (bench) app.setBenchScript(argv[2]);
@@ -632,5 +641,7 @@ int main(int argc, char** argv) {
         PIXELVR_LOG_ERROR("Initialization failed");
         return 1;
     }
-    return app.run();
+    const int rc = app.run();
+    closeTimer.t0 = std::chrono::steady_clock::now();
+    return rc;
 }

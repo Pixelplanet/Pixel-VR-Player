@@ -578,6 +578,16 @@ App::App() = default;
 #endif
 
 App::~App() {
+    // (What takes how long when the player closes: the headset no longer shows it, the log does.)
+    const bool ran = closeT0_.time_since_epoch().count() != 0;
+    auto lastT = std::chrono::steady_clock::now();
+    auto lap = [&lastT] {
+        const auto t = std::chrono::steady_clock::now();
+        const int ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(t - lastT).count());
+        lastT = t;
+        return ms;
+    };
+    int mediaMs = 0;
     watchdogRunning_.store(false);
     if (watchdogThread_.joinable()) {
         watchdogThread_.join();
@@ -589,8 +599,10 @@ App::~App() {
         screens_[slot].clip.shutdown();  // a slideshow clip's own engine (app_picture.cpp)
     }
     clipEngineReaper().drain();  // the clip engines retired on the way out are closed before the exit
+    mediaMs = lap();
 #endif
     plugins_.shutdownAll();  // plugins stop their devices before anything else goes away
+    if (ran) PIXELVR_LOG_INFO("Closing: opens and clips %d ms, plugins %d ms", mediaMs, lap());
 }
 
 void App::pauseMediaForAbsence() {
@@ -10661,6 +10673,14 @@ int App::run() {
         if (!xr_.pollEvents(exitRequested_) || exitRequested_) {
             break;
         }
+#ifdef PIXELVR_HAVE_FREETYPE
+        // Closing (beginClose): over once the download has ended. Not for ever: whatever still holds it
+        // (a share that does not answer) is waited for below, when the picture is gone.
+        // (Nor when the headset is taken off: the runtime may hand out no more frames then, and there is
+        // no picture to keep going.)
+        if (closing_ && (!browser_.downloadActive() || std::chrono::steady_clock::now() - closingAt_ > 5s ||
+                         !xr_.userPresent() || !VrKeyboard::instance().isUserPresent())) break;
+#endif
         // No frames run without a session: plugins still learn it lost focus, and the stall watchdog
         // must not call a frame loop that is not running "stalled". (A headset that is off *with* a
         // running session is idled by the other watchdog thread: this loop may be the very thing the
@@ -10806,6 +10826,12 @@ int App::run() {
             // Apply controller input that renderFrame synced this frame.
             const auto nowT = std::chrono::steady_clock::now();
             XrInputState in = xr_.input();
+            if (closing_) {  // (nothing can be started or opened any more)
+                in.clearButtons();
+                in.select = in.selectHeld = false;
+                in.comboEdge = -1;
+                in.thumbstickX = in.thumbstickY = in.thumbstickLX = in.thumbstickLY = in.thumbstickRX = in.thumbstickRY = 0.0f;
+            }
             const XrInputState rawIn = in;
             if (look_.active()) quietForLook(in);  // (updateLookAround reads rawIn, once the combo gate is known)
 #ifdef PIXELVR_HAVE_MEDIA
@@ -12418,7 +12444,7 @@ int App::run() {
             // is closed; poll every frame so completion is handled regardless of
             // whether the panel is visible.
             browser_.setDownloadDir(settings_.downloadDir());
-            {
+            if (!closing_) {  // (closing: a stopped download is no news, and nothing opens any more)
                 std::string donePath;
                 if (browser_.poll(donePath) == Browser::Result::Play &&
                     !donePath.empty()) {
@@ -12469,11 +12495,11 @@ int App::run() {
                     closeWhenDone_ = false;
                     closeWhenStored_ = false;
                     askConfirm("Close Player?", "The downloads are finished. Close the player now?",
-                               "Close Player", [this] { requestExit(); });
+                               "Close Player", [this] { beginClose(); });
                 } else if (step == dlmodel::CloseStep::kClose) {
                     closeWhenDone_ = false;
                     closeWhenStored_ = false;
-                    requestExit();
+                    beginClose();
                 }
             }
             if (browser_.downloadActive()) {
@@ -12508,7 +12534,7 @@ int App::run() {
             std::vector<std::string> drows;
             std::vector<std::string> dbtns;
             if (browser_.downloadActive() || browser_.hasQueuedDownloads()) {
-                dbtns.push_back(browser_.downloadPaused() ? "Resume All" : "Pause All");
+                dbtns.push_back(browser_.downloadHeld() ? "Resume All" : "Pause All");
                 dbtns.push_back("Stop Active");
             }
             dbtns.push_back("Clear Completed");
@@ -12580,6 +12606,9 @@ int App::run() {
                             std::snprintf(det, sizeof(det), "Downloading \xB7 %.1f / %.1f MB (%d%%)%s",
                                           j.bytes / 1048576.0, rowTotal / 1048576.0, pct, etaStr.c_str());
                         }
+                        if (j.listing) {  // (no sizes to show yet)
+                            std::snprintf(det, sizeof(det), "Looking for files \xB7 %zu found%s", j.files.size(), etaStr.c_str());
+                        }
                         di.detail = det;
                         std::snprintf(buf, sizeof(buf), "%s  %s", nm.c_str(), det);
                     } else if (j.state == 1) {
@@ -12623,7 +12652,7 @@ int App::run() {
                     if (j.isDir && !j.files.empty()) {
                         const bool wholePaused = (j.state == 0 && browser_.downloadPaused());
                         const std::string fd = dlmodel::folderDetail(j, fc, wholePaused);
-                        if (!fd.empty()) {
+                        if (!fd.empty() && !j.listing) {  // (still being read: its line says so)
                             di.detail = fd;
                             if (fd == "Paused") di.paused = true;  // its "Resume" resumes the files
                             else if (j.intoVault) di.detail += " \xB7 Stored in the vault";
@@ -13379,14 +13408,19 @@ int App::run() {
             // Downloads view interaction inside Unified Spatial Hub
             // Buttons: the D-pad / stick moves a focused row (the list scrolls to keep it in view; the
             // laser moving onto a row focuses it too), A runs its main action, Y opens its Options.
-            if (dlWin && !actionMenu_.visible) updateDownloadsNav(in, nowT, sbHover);
+            if (dlWin && !actionMenu_.visible) {
+                updateDownloadsNav(in, nowT, sbHover);
+            } else if (dlScrollDrag_) {
+                dlScrollDrag_ = false;
+                renderer_.setDownloadsScrollDragged(false);
+            }
             if (dlWin && (in.select || in.togglePlay) && laserActs && sbHover < 0) {
                 const int bi = renderer_.downloadsButtonHovered();
                 if (bi >= 0) {
                     // The footer buttons, read by their label (their places shift with what is there).
                     const std::string label =
                         (bi < static_cast<int>(dlFooterBtns_.size())) ? dlFooterBtns_[static_cast<std::size_t>(bi)] : "";
-                    if (label == "Pause All" || label == "Resume All") browser_.togglePause();
+                    if (label == "Pause All" || label == "Resume All") browser_.pauseOrResumeDownload();
                     else if (label == "Stop Active") askStopDownload();  // asks first
                     else if (label == "Clear Completed") browser_.clearFinished();
                     else if (label == "Cancel Close") { closeWhenDone_ = false; closeWhenStored_ = false; }
@@ -13405,20 +13439,15 @@ int App::run() {
                             if (arrow == hov && row.file < 0) {
                                 toggleDownloadExpanded(j.id);  // the folder's arrow opens / closes it
                             } else if (row.file >= 0) {
-                                // A file row: its small buttons (Pause / Resume, Stop), or the row
-                                // itself, which pauses / resumes that file. No question: nothing
-                                // whole is lost.
-                                if (row.file < static_cast<int>(j.files.size())) {
+                                // A file row: only its small buttons (Pause / Resume, Stop) act.
+                                // No question: nothing whole is lost. A click on its name does nothing.
+                                acted = jobBtn >= 0 && fileRowHasControls(row);
+                                if (acted) {
                                     const int fs = j.files[static_cast<std::size_t>(row.file)].state;
-                                    if (jobBtn == 1) {
-                                        browser_.stopFile(row.file);
-                                    } else if (fs == Browser::kFilePaused || fs == Browser::kFileStopped) {
-                                        browser_.resumeFile(row.file);
-                                    } else if (fs == Browser::kFileWaiting || fs == Browser::kFileActive) {
-                                        browser_.pauseFile(row.file);
-                                    } else {
-                                        acted = false;  // done / failed: its row does nothing
-                                    }
+                                    const bool held = fs == Browser::kFilePaused || fs == Browser::kFileStopped;
+                                    if (jobBtn == 1) browser_.stopFile(row.file);
+                                    else if (held) browser_.resumeFile(row.file);
+                                    else browser_.pauseFile(row.file);
                                 }
                             } else if (jobBtn == 1) {
                                 // Per-job X: the active transfer is stopped after a question (its part
@@ -13433,9 +13462,7 @@ int App::run() {
                             } else if (jobBtn == 0 && (j.state == 2 || j.state == 3) && dlmodel::jobRetryable(j)) {
                                 browser_.retryJob(row.job);  // same place as before; refused while its SD card is out
                             } else if (jobBtn == 0 && j.state == 0) {
-                                // Paused files only: "Resume" resumes them; else the whole transfer.
-                                if (dlmodel::folderPausedOnly(j, browser_.downloadPaused())) browser_.resumePausedFiles();
-                                else browser_.togglePause();
+                                browser_.pauseOrResumeDownload();
                             } else if (j.state == 1 && !j.localPath.empty()) {
                                 // Play / open it like the row's A button (never a plain copy in the
                                 // vault's download folder, nor a file a download still writes).
@@ -15731,7 +15758,34 @@ int App::run() {
     for (int slot = 0; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
         rememberPlaybackPosition(slot);
     }
+    // The picture goes before the rest is cleaned up: that takes a moment (open videos, shares that
+    // answer slowly, plugins), and the headset would show the last frame standing still all that time.
+#ifdef PIXELVR_HAVE_MEDIA
+    // (No sound out of the dark.)
+    for (ScreenState& sc : screens_) {
+        if (sc.open && !sc.web && !sc.picture) sc.engine.setPaused(true);
+        if (sc.open && sc.picture) sc.clip.setPausedAnyThread(true);
+        if (sc.opening) {  // (an open that ends now would start to play)
+            sc.engine.abortOpen();
+            sc.engine.setPaused(true);
+        }
+    }
+    if (backgroundRestoreSlot_ >= 0) {  // the music of the side panel: a slot of its own behind the screens
+        ScreenState& bg = screens_[kBackgroundMusicSlot];
+        if (bg.opening) bg.engine.abortOpen();
+        bg.engine.setPaused(true);
+    }
+    for (int slot = 0; slot < VulkanRenderer::kMaxVideoSlots; ++slot) {
+        if (screens_[slot].open && screens_[slot].web) webHosts_[slot].pauseMedia(true);
+    }
+#endif
     playbackMemory_.save();
+#ifdef PIXELVR_HAVE_FREETYPE
+    browser_.beginShutdownDownloads();  // (a SIGTERM comes here without beginClose(): told at once)
+#endif
+    // (The plugins are not told of this pause: Watch Together would pause everybody in its room because
+    // one of them closed the player. They hear "shutdown" in ~App, as ever.)
+    if (VrKeyboard::instance().isUserPresent()) xr_.leaveSession();
 #ifdef PIXELVR_HAVE_FREETYPE
     // A running download stops now (its partial file goes), before the XR / Vulkan teardown: the
     // player must not live on after quitting, waiting for smbclient (forever for a paused one).
@@ -15749,6 +15803,7 @@ int App::run() {
     VrKeyboard::instance().shutdown();
     renderModels_.shutdown();  // destroy XR model handles before the session
     PIXELVR_LOG_INFO("Shutting down");
+    closeT0_ = std::chrono::steady_clock::now();
     return 0;
 }
 

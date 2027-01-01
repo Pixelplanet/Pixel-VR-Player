@@ -789,6 +789,52 @@ void downloadsModelChecks() {
               dm::fileStateText(file("a", 1, Browser::kFileFailed), 0) == "Failed",
           "downloads: a file row says Waiting, a percentage (held at 100), Paused, Done, Stopped, Failed");
 
+    // What is fetched next: the list's order, but a file resumed on its row comes first.
+    {
+        std::vector<Browser::DownloadFile> fs = {file("a", 1, Browser::kFileDone), file("b", 1, Browser::kFileWaiting),
+                                                 file("c", 1, Browser::kFileActive), file("d", 1, Browser::kFileWaiting),
+                                                 file("e", 1, Browser::kFileWaiting), file("f", 1, Browser::kFilePaused)};
+        const bool order = Browser::nextWaitingFile(fs) == 1;
+        fs[4].resumeTurn = 7;
+        const bool one = Browser::nextWaitingFile(fs) == 4 && dm::fileStateText(fs[4], 0) == "Next";
+        fs[3].resumeTurn = 9;  // (resumed later than e)
+        const bool two = Browser::nextWaitingFile(fs) == 4;
+        fs[4].state = Browser::kFileDone;
+        const bool then = Browser::nextWaitingFile(fs) == 3;
+        fs[5].resumeTurn = 1;  // (paused again: its turn does not count)
+        const bool held = Browser::nextWaitingFile(fs) == 3;
+        check(order && one && two && then && held, "downloads: a resumed file is next, several in the order they were resumed");
+        check(Browser::nextWaitingFile({}) == -1 && Browser::nextWaitingFile({file("a", 1, Browser::kFilePaused)}) == -1,
+              "downloads: nothing waits, nothing is next");
+    }
+    // A folder that is still being read is not "only paused files left".
+    {
+        Browser::DownloadJob reading;
+        reading.isDir = true;
+        reading.files = {file("a", 1, Browser::kFilePaused)};
+        const bool left = dm::folderPausedOnly(reading, false);
+        reading.listing = true;
+        check(left && !dm::folderPausedOnly(reading, false) && dm::folderPausedOnly(reading, true),
+              "downloads: a folder still being read is paused only as a whole");
+    }
+    // The stick as a wheel: at once, slow for a light push, fast for a full one, still when let go.
+    {
+        const auto inOneSecond = [](float stick) {
+            float accum = 0.0f;
+            int rows = 0;
+            for (int k = 0; k < 72; ++k) rows += dm::wheelRows(stick, 1.0f / 72.0f, accum);
+            return rows;
+        };
+        float accum = 0.0f;
+        const bool atOnce = dm::wheelRows(-0.5f, 0.01f, accum) == 1 && dm::wheelRows(-0.5f, 0.01f, accum) == 0;
+        const bool turn = dm::wheelRows(0.5f, 0.01f, accum) == -1;
+        const bool stop = dm::wheelRows(0.1f, 0.01f, accum) == 0 && accum == 0.0f;
+        const int light = inOneSecond(-0.3f), full = inOneSecond(-1.0f);
+        check(atOnce && turn && stop, "downloads: the stick scrolls at once, turns round at once and stops when let go");
+        check(light >= 3 && light <= 5 && full >= 22 && full <= 26 && inOneSecond(1.0f) == -full && inOneSecond(0.0f) == 0,
+              "downloads: a light push scrolls slowly, a full one fast, up as fast as down");
+    }
+
     // The flat row list: every job's row, then its files' rows while the folder is open. A failed
     // listing and a single file never get file rows.
     std::vector<Browser::DownloadJob> jobs;

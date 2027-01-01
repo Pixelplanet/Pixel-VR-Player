@@ -1723,6 +1723,16 @@ static void testStallWatchdog() {
         off.setIdle(false);
         off.stop();
         check(idleQuiet, "no session (headset off): a frame loop that is not running is no stall");
+        // The player closes with the last picture still up: stopping must not wait for the next look.
+        StallWatchdog slow;
+        StallWatchdog::Options rare = opt;
+        rare.pollMs = 3000;
+        slow.start(rare);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));  // (it is in its pause now)
+        const auto t0 = std::chrono::steady_clock::now();
+        slow.stop();
+        const auto stopMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        check(stopMs < 1000 && !slow.running(), "stopping the watchdog wakes it out of its pause");
     }
     std::fflush(stderr);
     ::dup2(saved, 2);

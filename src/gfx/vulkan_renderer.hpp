@@ -845,6 +845,21 @@ public:
     }
     // Downloads list: the rows that fit are shown; the stick scrolls through the rest.
     void scrollDownloads(int delta);
+    // How far it can be scrolled (0: every row is on the panel), and whether the laser points at the
+    // list or its scrollbar (the stick then scrolls it like a wheel).
+    int downloadMaxFirst() const;
+    bool downloadsListPointed() const { return downloadsListPointed_; }
+    // Its scrollbar is a laser target: hovered, where the laser is along the thumb's way (0 = top,
+    // 1 = bottom; also past its ends while a drag goes on; false while off the panel), where the thumb
+    // is, and whether the laser is on the thumb itself (a drag then keeps its hold on it).
+    bool downloadsScrollbarHovered() const { return downloadsScrollHovered_; }
+    bool downloadsScrollbarPointer(float& frac) const;
+    float downloadsScrollPos() const;
+    bool downloadsScrollbarOnThumb() const;
+    void setDownloadsScrollDragged(bool dragged) { downloadsScrollDragged_ = dragged; }
+    void scrollDownloadsTo(float frac);
+    // The first and the last row on the panel (row indexes); false while there is none.
+    bool downloadsVisibleRows(int& first, int& last) const;
     int downloadsFilter() const { return downloadsFilter_; }
     void setActiveDownloadCount(int c) { activeDownloadCount_ = c; }
 
@@ -2228,7 +2243,6 @@ private:
     // rects. Shared by the drawing and the laser's hit-test, so they cannot disagree.
     void downloadRowsShown(std::vector<DownloadRowVis>& out) const;
     int downloadsShownCount() const;
-    int downloadMaxFirst() const;  // the last first-row that still fills the list
     int downloadsJobBtnHovered_ = -1;
     // Whether a job with `state` is listed under the current downloads filter
     // (0 = all, 1 = active/paused/queued, 2 = completed).
@@ -2638,6 +2652,9 @@ private:
     bool browserLoading_ = false;
     std::string browserReadout_;
     bool browserScrollHovered_ = false;
+    bool downloadsScrollHovered_ = false, downloadsScrollDragged_ = false, downloadsListPointed_ = false;
+    bool downloadsScrollYValid_ = false;
+    float downloadsScrollY_ = 0.0f;  // the laser's height on the panel, for a drag of the Downloads scrollbar
     float browserScrollFrac_ = 0.0f;
     bool browserScrollFracValid_ = false;
     bool keyboardRevealHovered_ = false;  // header "New folder" button shown

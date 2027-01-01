@@ -66,7 +66,11 @@ void StallWatchdog::start(Options opt) {
 }
 
 void StallWatchdog::stop() {
-    if (!running_.exchange(false, std::memory_order_relaxed)) return;
+    {
+        std::lock_guard<std::mutex> lk(wakeMutex_);  // (or the thread could miss the call between its check and its pause)
+        if (!running_.exchange(false, std::memory_order_relaxed)) return;
+    }
+    wake_.notify_all();
     if (thread_.joinable()) thread_.join();
     stalled_.store(false, std::memory_order_relaxed);
 }
@@ -88,8 +92,10 @@ void StallWatchdog::loop() {
     auto lastBeat = Clock::now();
     bool stalled = false;
     while (running_.load(std::memory_order_relaxed)) {
-        std::this_thread::sleep_for(poll);
-        if (!running_.load(std::memory_order_relaxed)) break;
+        {
+            std::unique_lock<std::mutex> lk(wakeMutex_);
+            if (wake_.wait_for(lk, poll, [this] { return !running_.load(std::memory_order_relaxed); })) break;
+        }
         const uint64_t b = beats_.load(std::memory_order_relaxed);
         const auto now = Clock::now();
         if (idle_.load(std::memory_order_relaxed)) {  // (no frames are expected: nothing is stalled)

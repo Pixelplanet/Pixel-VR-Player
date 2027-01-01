@@ -47,6 +47,7 @@ std::string keyOf(const std::string& path) {
 // seeks and short reads; playback's read-ahead buffer is not needed here).
 struct RemoteAvio {
     std::unique_ptr<RemoteFile> file;
+    const std::atomic<bool>* stop = nullptr;  // (set: reads give up)
     int64_t pos = 0;
     AVIOContext* ctx = nullptr;
     ~RemoteAvio() {
@@ -59,6 +60,7 @@ struct RemoteAvio {
 
 int remoteAvioRead(void* opaque, uint8_t* buf, int size) {
     auto* r = static_cast<RemoteAvio*>(opaque);
+    if (r->stop && r->stop->load()) return AVERROR_EXIT;
     const int n = r->file->read(buf, size);
     if (n < 0) return AVERROR(EIO);
     if (n == 0) return AVERROR_EOF;
@@ -68,6 +70,7 @@ int remoteAvioRead(void* opaque, uint8_t* buf, int size) {
 
 int64_t remoteAvioSeek(void* opaque, int64_t offset, int whence) {
     auto* r = static_cast<RemoteAvio*>(opaque);
+    if (r->stop && r->stop->load()) return -1;
     const int64_t size = r->file->size();
     if (whence & AVSEEK_SIZE) return size >= 0 ? size : AVERROR(ENOSYS);
     int64_t p;
@@ -82,8 +85,10 @@ int64_t remoteAvioSeek(void* opaque, int64_t offset, int whence) {
     return p;
 }
 
-bool openRemoteFormat(const std::string& path, AVFormatContext*& fmt, std::unique_ptr<RemoteAvio>& holder) {
+bool openRemoteFormat(const std::string& path, AVFormatContext*& fmt, std::unique_ptr<RemoteAvio>& holder,
+                      const std::atomic<bool>* stop) {
     holder = std::make_unique<RemoteAvio>();
+    holder->stop = stop;
     std::string err;
     holder->file = openRemoteMedia(path, err);
     constexpr int kBuf = 1 << 18;
@@ -146,13 +151,14 @@ int middleBrightness(const AVFrame* f, int shift) {
 
 }  // namespace
 
-float LetterboxDetector::measure(const std::string& path, int* framesJudged) {
+float LetterboxDetector::measure(const std::string& path, int* framesJudged, const std::atomic<bool>* stop) {
+    [[maybe_unused]] const auto stopped = [stop] { return stop != nullptr && stop->load(); };
     if (framesJudged) *framesJudged = 0;
 #ifdef PIXELVR_HAVE_MEDIA
     AVFormatContext* fmt = nullptr;
     std::unique_ptr<VaultAvio> vaultIo;  // encrypted vault file: decrypted while reading (outlives fmt)
     std::unique_ptr<RemoteAvio> remoteIo;  // a file on a network share (outlives fmt)
-    const bool opened = isRemotePath(path) ? openRemoteFormat(path, fmt, remoteIo)
+    const bool opened = isRemotePath(path) ? openRemoteFormat(path, fmt, remoteIo, stop)
                         : vaultcrypto::isEncrypted(path) ? openVaultFormat(path, fmt, vaultIo)
                         : avformat_open_input(&fmt, path.c_str(), nullptr, nullptr) >= 0;
     if (!opened) {
@@ -182,6 +188,7 @@ float LetterboxDetector::measure(const std::string& path, int* framesJudged) {
         int minTop = 1 << 30, minBottom = 1 << 30;
         const double spots[] = {0.12, 0.25, 0.38, 0.5, 0.62, 0.75, 0.88, 0.95};
         for (double at : spots) {
+            if (stopped()) break;
             if (dur > 20.0) {
                 av_seek_frame(fmt, -1, static_cast<int64_t>(at * dur * AV_TIME_BASE), AVSEEK_FLAG_BACKWARD);
                 avcodec_flush_buffers(cc);
@@ -191,7 +198,7 @@ float LetterboxDetector::measure(const std::string& path, int* framesJudged) {
             bool got = false;
             // Up to 150 video packets (the decoder's threads hold a few back); packets of other streams
             // are counted apart: lossless audio comes in a thousand small packets a second.
-            for (int k = 0, vk = 0; k < 40000 && vk < 150 && !got && av_read_frame(fmt, pk) >= 0; ++k) {
+            for (int k = 0, vk = 0; k < 40000 && vk < 150 && !got && !stopped() && av_read_frame(fmt, pk) >= 0; ++k) {
                 if (pk->stream_index == vs) {
                     ++vk;
                     if (avcodec_send_packet(cc, pk) >= 0) got = avcodec_receive_frame(cc, fr) >= 0;
@@ -238,6 +245,7 @@ float LetterboxDetector::measure(const std::string& path, int* framesJudged) {
     return out;
 #else
     (void)path;
+    (void)stopped;
     return 0.0f;
 #endif
 }
@@ -353,7 +361,8 @@ void LetterboxDetector::loop() {
             path = queue_.front();
         }
         int judged = 0;
-        const float frac = measure(path, &judged);
+        const float frac = measure(path, &judged, &stop_);
+        if (stop_) return;  // (the player closes: half a measurement is none)
         PIXELVR_LOG_INFO("Letterbox: %.1f %% top and bottom (%d frames judged)", frac * 100.0f, judged);
         std::lock_guard<std::mutex> l(mu_);
         if (!queue_.empty()) queue_.pop_front();

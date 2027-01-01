@@ -278,7 +278,11 @@ int App::updateHubNav(XrInputState& in, std::chrono::steady_clock::time_point no
         // step up / down, Right opens a folder's files and Left closes them; a fresh Left that
         // closes nothing goes onto the rail (a held one does nothing).
         if (downloadsWindow_ && !settings_.isOpen()) {
-            const int dx = navStepX(in.thumbstickX, now);
+            // (Only a push that is mostly sideways: the stick is held down for seconds to scroll, and a
+            // little tilt must not close the folder under it.)
+            const bool sideways = std::fabs(in.thumbstickX) > std::fabs(in.thumbstickY);
+            // (Skipped, not read as let go: that would count one push as two.)
+            const int dx = sideways || std::fabs(in.thumbstickX) < 0.20f ? navStepX(in.thumbstickX, now) : 0;
             if (dx != 0 && downloadsNavHorizontal(dx)) {
                 consumeStick();
             } else if (dx < 0 && navLastFresh_) {
@@ -523,15 +527,63 @@ void App::updateDownloadsNav(XrInputState& in, std::chrono::steady_clock::time_p
     }
     // The row under the laser takes the focus while the laser owns it (LaserFocus: it moved since
     // the last D-pad step), so a laser resting on one does not undo D-pad steps.
+    // (Not while the scrollbar is held: the beam may slide over the rows beside it.)
     const int hov = renderer_.downloadsHovered();
-    if (hov >= 0 && laserFocus_.laserOwns() && shownPos(hov) >= 0) dlFocus_ = hov;
+    if (hov >= 0 && !dlScrollDrag_ && laserFocus_.laserOwns() && shownPos(hov) >= 0) dlFocus_ = hov;
     dlHoverSeen_ = hov;
+    renderer_.setDownloadsFocus(dlFocus_);  // (before any scrolling: it brings a new focus into view)
     int pos = std::max(0, shownPos(dlFocus_));
-    if (hubNavZone_ == VR::kNavContent && !shown.empty()) {
-        if (const int dy = navStep(in.thumbstickY, now)) {
-            pos = std::clamp(pos + dy, 0, static_cast<int>(shown.size()) - 1);
-            dlFocus_ = shown[static_cast<std::size_t>(pos)];
+    bool scrolled = false;
+    // The scrollbar: grabbed with the trigger and pulled. On the thumb it keeps the place it was
+    // grabbed at; beside it the thumb comes to the laser first.
+    if (in.select && sbHover < 0 && renderer_.downloadsScrollbarHovered()) {
+        float at = 0.0f;
+        dlScrollDrag_ = renderer_.downloadsScrollbarPointer(at);
+        dlScrollGrab_ = renderer_.downloadsScrollbarOnThumb() ? renderer_.downloadsScrollPos() - at : 0.0f;
+        in.select = false;
+        in.togglePlay = false;
+        xr_.triggerHaptic(renderer_.pointerHand() == 0 ? 0 : 1, 0.015f, 0.0f, 0.4f);
+    }
+    if (dlScrollDrag_ && !in.selectHeld) dlScrollDrag_ = false;
+    renderer_.setDownloadsScrollDragged(dlScrollDrag_);
+    if (float at = 0.0f; dlScrollDrag_ && renderer_.downloadsScrollbarPointer(at)) {
+        renderer_.scrollDownloadsTo(at + dlScrollGrab_);
+        scrolled = true;
+    }
+    // The stick while the laser points at the list: it scrolls the rows under the laser, like a wheel
+    // (the further it is pushed the faster). A row under a resting laser would else take the focus
+    // back after every step, and the list never moved on. The D-pad always steps from row to row.
+    const bool dpad = in.dpadUpHeld || in.dpadDownHeld || in.dpadLeftHeld || in.dpadRightHeld;
+    const bool wheel = !dlScrollDrag_ && !dpad && hubNavZone_ == VR::kNavContent && !navStickOwned_ &&
+                       renderer_.downloadsListPointed() && renderer_.downloadMaxFirst() > 0;
+    // Pushed sideways: a folder opens / closes, nothing scrolls. (Not a stick at rest, which is never
+    // exactly 0 / 0: the wheel must see that it was let go.)
+    const bool tilted = std::fabs(in.thumbstickX) >= 0.25f && std::fabs(in.thumbstickX) > std::fabs(in.thumbstickY);
+    const float wheelDt = std::clamp(std::chrono::duration<float>(now - dlWheelAt_).count(), 0.0f, 0.1f);
+    dlWheelAt_ = now;
+    if (wheel) {
+        if (const int rows = tilted ? 0 : dlmodel::wheelRows(in.thumbstickY, wheelDt, dlWheelAccum_)) {
+            renderer_.scrollDownloads(rows);
+            laserFocus_.take();  // (the row that comes under the laser is the marked one)
+            scrolled = true;
         }
+        // (Still held when the laser leaves the list: no row step at once.)
+        navArmed_ = std::fabs(in.thumbstickY) < 0.20f;
+        navNextRepeat_ = now + std::chrono::milliseconds(350);
+    } else {
+        dlWheelAccum_ = 0.0f;
+        if (!dlScrollDrag_ && hubNavZone_ == VR::kNavContent && !shown.empty()) {
+            if (const int dy = navStep(in.thumbstickY, now)) {
+                pos = std::clamp(pos + dy, 0, static_cast<int>(shown.size()) - 1);
+                dlFocus_ = shown[static_cast<std::size_t>(pos)];
+            }
+        }
+    }
+    // The marked row stays on the panel: after scrolling past it, the nearest row that is shown.
+    if (int firstRow = 0, lastRow = 0; scrolled && renderer_.downloadsVisibleRows(firstRow, lastRow)) {
+        dlFocus_ = std::clamp(dlFocus_, firstRow, lastRow);
+        if (shownPos(dlFocus_) < 0) dlFocus_ = firstRow;
+        pos = std::max(0, shownPos(dlFocus_));
     }
     dlFocusPos_ = pos;
     // Keep the focus's identity with the row (Right / Left may have moved it earlier this frame).
@@ -556,11 +608,40 @@ void App::updateDownloadsNav(XrInputState& in, std::chrono::steady_clock::time_p
         (!laserFocus_.laserOwns() || !laserOnCards)) {
         downloadPrimaryAction(dlFocus_, in);
         in.togglePlay = false;
+    } else if (in.togglePlay && hubNavZone_ == VR::kNavContent && sbHover < 0 && hov >= 0 && hov == dlFocus_ && !dlScrollDrag_ &&
+               renderer_.downloadsJobButtonHovered() < 0 && renderer_.downloadsArrowHovered() < 0 &&
+               hov < static_cast<int>(dlRows_.size())) {
+        // A with the laser on a row, beside its buttons: its menu (a finished download opens below).
+        // Never Pause at once: the press was not on that button.
+        const dlmodel::Row r = dlRows_[static_cast<std::size_t>(hov)];
+        const bool unfinishedJob = r.file < 0 && r.job >= 0 && r.job < static_cast<int>(jobs.size()) &&
+                                   jobs[static_cast<std::size_t>(r.job)].state != 1;
+        if (unfinishedJob || fileRowHasControls(r)) {
+            openDownloadMenu();
+            in.togglePlay = false;
+            xr_.triggerHaptic(navHand(), 0.020f, 0.0f, 0.4f);
+        }
     }
 #else
     (void)in;
     (void)now;
     (void)sbHover;
+#endif
+}
+
+bool App::fileRowHasControls(const dlmodel::Row& r) const {
+#ifdef PIXELVR_HAVE_FREETYPE
+    // (Only the running job's files: the per-file commands go to the running download, and another
+    // job's row 3 is not its file 3.)
+    const auto& jobs = browser_.downloadJobs();
+    if (r.file < 0 || r.job < 0 || r.job >= static_cast<int>(jobs.size()) || r.job != browser_.activeDownloadJob()) return false;
+    const auto& j = jobs[static_cast<std::size_t>(r.job)];
+    if (j.state != 0 || r.file >= static_cast<int>(j.files.size())) return false;
+    const int fs = j.files[static_cast<std::size_t>(r.file)].state;
+    return fs != Browser::kFileDone && fs != Browser::kFileFailed;
+#else
+    (void)r;
+    return false;
 #endif
 }
 
@@ -572,12 +653,10 @@ void App::downloadPrimaryAction(int row, XrInputState& in) {
     if (r.job < 0 || r.job >= static_cast<int>(jobs.size())) return;
     const auto& j = jobs[static_cast<std::size_t>(r.job)];
     if (r.file >= 0) {
-        // A file row: A pauses / resumes that file (no question: nothing whole is lost).
-        if (r.file >= static_cast<int>(j.files.size())) return;
-        const int fs = j.files[static_cast<std::size_t>(r.file)].state;
-        if (fs == Browser::kFilePaused || fs == Browser::kFileStopped) browser_.resumeFile(r.file);
-        else if (fs == Browser::kFileWaiting || fs == Browser::kFileActive) browser_.pauseFile(r.file);
-        else return;
+        // A file row: A opens its menu (Pause / Resume, Stop). The row itself never pauses anything:
+        // only its buttons and that menu do.
+        if (!fileRowHasControls(r)) return;
+        openDownloadMenu();
         xr_.triggerHaptic(navHand(), 0.020f, 0.0f, 0.4f);
         return;
     }
@@ -585,9 +664,7 @@ void App::downloadPrimaryAction(int row, XrInputState& in) {
     if (state == 1) {
         openFinishedDownload(r.job, in);  // Play (a folder: open it)
     } else if (state == 0) {
-        // Paused files only: "Resume" resumes them; else the whole transfer, as before.
-        if (dlmodel::folderPausedOnly(j, browser_.downloadPaused())) browser_.resumePausedFiles();
-        else browser_.togglePause();
+        browser_.pauseOrResumeDownload();
         xr_.triggerHaptic(navHand(), 0.020f, 0.0f, 0.4f);
     } else if ((state == 2 || state == 3) && dlmodel::jobRetryable(j)) {
         browser_.retryJob(r.job);  // same place as before; refused while its SD card is out
@@ -697,7 +774,7 @@ void App::openDownloadMenu() {
                     }
                     actionMenu_.options.push_back("Remove from List");
                 } else if (j.state == 0) {
-                    actionMenu_.options.push_back(browser_.downloadPaused() ? "Resume" : "Pause");
+                    actionMenu_.options.push_back(browser_.downloadHeld() ? "Resume" : "Pause");
                     actionMenu_.options.push_back("Stop Download");  // asks first: its part is deleted
                 } else if (j.state == 2 || j.state == 3) {
                     // (No Retry when the job's files were stored in the vault: a retry cannot tell
@@ -756,8 +833,10 @@ void App::chooseDownloadMenu(const std::string& opt, XrInputState& in) {
         if (state == 0) askStopDownload();
         return;
     }
-    if ((opt == "Pause" || opt == "Resume") && state == 0) {
-        browser_.togglePause();
+    if (opt == "Resume" && state == 0) {
+        browser_.resumeDownload();
+    } else if (opt == "Pause" && state == 0) {
+        if (!browser_.downloadHeld()) browser_.togglePause();
     } else if (opt == "Retry" || opt == "Fetch Missing Files") {
         browser_.retryJob(job);
     } else if (opt == "Remove from List" || opt == "Remove from Queue") {
@@ -909,7 +988,7 @@ void App::askClosePlayer() {
     }
     const bool running = browser_.downloadActive() || browser_.hasQueuedDownloads();
     if (!running && !storing) {
-        askConfirm("Close Player?", "Close the player now?", "Close Player", [this] { requestExit(); });
+        askConfirm("Close Player?", "Close the player now?", "Close Player", [this] { beginClose(); });
         return;
     }
     if (!running) {
@@ -933,8 +1012,7 @@ void App::askClosePlayer() {
                       closeWhenDone_ = true;
                       closeWhenStored_ = false;
                       closeFailMark_ = browser_.failureSerial();  // (only a NEW failure stops the close)
-                      browser_.resumePausedFiles();  // "Finish" resumes paused transfers
-                      if (browser_.downloadPaused()) browser_.togglePause();
+                      browser_.resumeDownload();  // "Finish" resumes paused transfers
                   }
               });
 #endif
@@ -957,6 +1035,24 @@ void App::requestCloseNow() {
         closeFailMark_ = browser_.failureSerial();
         return;  // (the frame loop closes once the storing is done)
     }
+    beginClose();
+}
+
+// The player closes. A download that runs is stopped first, and removing its unfinished file can take
+// a second or more (gigabytes on a busy disk): meanwhile the frames go on and the hub says so, instead
+// of a picture that stands still (run() ends the frame loop once the download has ended).
+void App::beginClose() {
+    if (closing_) return;
+    closing_ = true;
+    closingAt_ = std::chrono::steady_clock::now();
+#ifdef PIXELVR_HAVE_FREETYPE
+    browser_.beginShutdownDownloads();
+    if (browser_.downloadActive()) {
+        PIXELVR_LOG_INFO("Closing: waiting for the download to stop");
+        showNotice("Closing the player...", false, false, 60.0);
+        return;
+    }
+#endif
     requestExit();
 }
 

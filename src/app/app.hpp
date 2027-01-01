@@ -90,6 +90,7 @@ private:
     XrContext xr_;
     RenderModelSystem renderModels_;
     bool exitRequested_ = false;
+    std::chrono::steady_clock::time_point closeT0_{};  // run() has ended: the members are taken down now (~App logs)
 
     // Transport HUD auto-hide timer.
     std::chrono::steady_clock::time_point uiUntil_{};
@@ -351,12 +352,17 @@ private:
     std::string dlFocusRel_;      // ... and which file (empty: the job's own row)
     int dlFocusPos_ = 0;          // its place in the shown list (kept when the row goes)
     int dlHoverSeen_ = -1;
+    bool dlScrollDrag_ = false;   // trigger held after grabbing the list's scrollbar
+    float dlScrollGrab_ = 0.0f;   // where on the thumb it was grabbed (from the laser to the thumb's place)
+    float dlWheelAccum_ = 0.0f;   // the stick over the list: rows scrolled so far, the part under one
+    std::chrono::steady_clock::time_point dlWheelAt_{};
     std::set<uint64_t> dlExpanded_;  // the open folder jobs (by job id; pruned to the live jobs)
     std::vector<dlmodel::Row> dlRows_;  // the rows passed to the renderer, in the same order
     std::vector<std::string> dlFooterBtns_;  // the footer buttons as built (a click reads them by label)
     uint64_t dlMenuJobId_ = 0;       // the job the Options menu was opened for (0: none)
     std::string dlMenuRel_;       // ... and the file (empty: the job's own row)
     void updateDownloadsNav(XrInputState& in, std::chrono::steady_clock::time_point now, int sbHover);
+    bool fileRowHasControls(const dlmodel::Row& r) const;  // a file of the running download that can be paused, resumed or stopped
     void downloadPrimaryAction(int row, XrInputState& in);  // Play / Pause / Retry / a file's pause
     void toggleDownloadExpanded(uint64_t jobId);          // a folder row's arrow / Right / Left
     void setDlFocusRow(int row);  // the focused row, with its identity (job uri, file rel)
@@ -376,6 +382,9 @@ private:
     // The rail's power button: asks before closing; while downloads run it offers to close once
     // they are finished (closeWhenDone_, the hub's note, cancelled from the note or the button).
     void askClosePlayer();
+    void beginClose();       // closes the player: a running download stops first, the frames go on meanwhile
+    bool closing_ = false;   // beginClose() was called: input and download news are ignored
+    std::chrono::steady_clock::time_point closingAt_{};
     void requestCloseNow();  // Close Now: finished files stay (a vault download's are stored first)
     bool closeWhenDone_ = false;  // close the player when the downloads are finished
     // Close Now while a vault download's finished files are still being encrypted into the vault:

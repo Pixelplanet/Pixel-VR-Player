@@ -7,6 +7,7 @@
 #include "ui/browser.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <string>
 #include <vector>
 
@@ -64,7 +65,8 @@ constexpr int kFolderPausedOnly = 5;
 inline int folderRunState(const Browser::DownloadJob& job, const FolderCount& c, bool wholeFolderPaused) {
     if (job.state != 0) return job.state;
     if (wholeFolderPaused) return kFolderPausedOnly;
-    if (c.listed && c.waiting == 0 && c.active == 0 && c.failed == 0 && c.paused > 0) return kFolderPausedOnly;
+    // (Not while the folder is still being read: more files are coming.)
+    if (!job.listing && c.listed && c.waiting == 0 && c.active == 0 && c.failed == 0 && c.paused > 0) return kFolderPausedOnly;
     return kFolderDownloading;
 }
 
@@ -115,8 +117,28 @@ inline std::string fileStateText(const Browser::DownloadFile& f, long long liveB
         case Browser::kFileDone: return "Done";
         case Browser::kFileStopped: return "Stopped";
         case Browser::kFileFailed: return "Failed";
-        default: return "Waiting";
+        default: return f.resumeTurn > 0 ? "Next" : "Waiting";  // (resumed on its row: after the running one)
     }
+}
+
+// The stick as a wheel over the list: how many rows to scroll in this frame (positive: down), 0 mostly.
+// From a light push (3 rows a second) to a full one (24, a folder of hundreds in a few seconds); the
+// first row comes at once, `accum` keeps the part of a row between frames.
+inline int wheelRows(float stickY, float dt, float& accum) {
+    constexpr float kDead = 0.25f, kSlow = 3.0f, kFast = 24.0f;
+    const float push = std::fabs(stickY);
+    if (push < kDead) {
+        accum = 0.0f;
+        return 0;
+    }
+    const float dir = stickY > 0.0f ? -1.0f : 1.0f;  // push up = toward the top row
+    const float f = std::clamp((push - kDead) / (1.0f - kDead), 0.0f, 1.0f);
+    if (accum == 0.0f || accum * dir < 0.0f) accum = dir;  // (pushed just now, or the other way)
+    else accum += dir * (kSlow + (kFast - kSlow) * f * f) * dt;
+    const int rows = static_cast<int>(accum);
+    accum -= static_cast<float>(rows);
+    if (accum == 0.0f) accum = dir * 1e-4f;  // (still held: not "pushed just now" again)
+    return rows;
 }
 
 // One row of the Downloads list: a job's own row (file = -1), or one of its files' rows.

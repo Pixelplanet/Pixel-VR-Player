@@ -6,6 +6,7 @@
 // seen on ANY counted frame (minus a small margin), so a dark scene can never cut into the picture.
 #pragma once
 
+#include <atomic>
 #include <condition_variable>
 #include <deque>
 #include <mutex>
@@ -33,7 +34,8 @@ public:
     void forgetIf(const std::function<bool(const std::string&)>& match);
 
     // The measurement itself (also used by tools/letterbox_test).
-    static float measure(const std::string& path, int* framesJudged = nullptr);
+    // `stop` set while it runs: it gives up at the next packet or network read (the result says nothing then).
+    static float measure(const std::string& path, int* framesJudged = nullptr, const std::atomic<bool>* stop = nullptr);
 
 private:
     void loop();
@@ -46,7 +48,7 @@ private:
     std::unordered_map<std::string, float> privateResults_;  // vault files: this session only, never saved
     std::deque<std::string> privateQueued_;                  // paths in queue_ that are private
     std::string file_;
-    bool stop_ = false;
+    std::atomic<bool> stop_{false};
     std::thread worker_;
 };
 

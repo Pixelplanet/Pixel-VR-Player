@@ -4706,6 +4706,73 @@ void downloadsPages(Rig& rig, const std::string& dir) {
               "downloads: the pending-close note has a free line of its own, the footer stays put");
         r.setClosePending(false);
         r.setCloseNote("");
+        // 11. A long folder: its scrollbar is grabbed and pulled with the laser, and the list scrolls
+        //     under a laser that rests on a row (as App::updateDownloadsNav does both).
+        aim(0.880f, 0.0f);
+        const bool shortBar = r.downloadsScrollbarHovered();  // (7 of 8 rows shown: there is a bar)
+        Browser::DownloadJob big = folder;
+        for (int i = 0; i < 200; ++i) {
+            Browser::DownloadFile f;
+            f.rel = f.name = "clip " + std::to_string(i) + ".mp4";
+            f.size = 50 * 1048576;
+            big.files.push_back(f);
+        }
+        showList({single}, false, false);
+        aim(0.880f, 0.0f);
+        const bool noBar = !r.downloadsScrollbarHovered();
+        showList({big, single}, true, true);
+        settle(4);
+        const int maxFirst = r.downloadMaxFirst();
+        aim(0.880f, 0.0f);
+        const bool bar = r.downloadsScrollbarHovered() && r.downloadsHovered() == -1 && r.downloadsListPointed();
+        check(shortBar && noBar && bar && maxFirst > 190, "downloads: the laser hits the scrollbar when there is something to scroll");
+        // Grabbed on the thumb (at the top), pulled down: the thumb stays under the laser.
+        const float topY = 0.300f;  // (within the thumb while the list is at its start)
+        aim(0.880f, topY);
+        float at = 0.0f;
+        const bool onThumb = r.downloadsScrollbarOnThumb() && r.downloadsScrollbarPointer(at);
+        const float grab = r.downloadsScrollPos() - at;
+        r.setDownloadsScrollDragged(true);
+        r.scrollDownloadsTo(at + grab);
+        const bool still = r.downloadsScrollPos() == 0.0f;
+        bool follows = true;
+        float before = 0.0f;
+        for (float y = topY; y > -0.30f; y -= 0.05f) {
+            aim(0.880f, y);
+            if (r.downloadsScrollbarPointer(at)) r.scrollDownloadsTo(at + grab);
+            follows = follows && r.downloadsScrollbarOnThumb() && r.downloadsScrollPos() >= before;
+            before = r.downloadsScrollPos();
+        }
+        // (Off the bar to the side and past its end: the drag goes on.)
+        aim(0.40f, -0.42f);
+        const bool past = r.downloadsScrollbarPointer(at);
+        r.scrollDownloadsTo(at + grab);
+        const bool end = r.downloadsScrollPos() == 1.0f;
+        settle(6);
+        viewFull("long_dragged_to_the_end");
+        aim(0.40f, 0.48f);
+        if (r.downloadsScrollbarPointer(at)) r.scrollDownloadsTo(at + grab);
+        const bool back = r.downloadsScrollPos() == 0.0f;
+        r.setDownloadsScrollDragged(false);
+        check(onThumb && still && follows && past && end && back, "downloads: the scrollbar follows the laser to both ends");
+        // The list under a resting laser: after each scroll the focus is the row now under it, and
+        // giving that row the focus moves nothing.
+        r.setDownloadsFocus(0);
+        aim(0.10f, 0.0f);
+        bool moves = true;
+        int firstRow = 0, lastRow = 0;
+        for (int k = 1; k <= 150; ++k) {
+            const int under = r.downloadsHovered();
+            if (under >= 0) r.setDownloadsFocus(under);
+            r.scrollDownloads(1);
+            aim(0.10f, 0.0f);
+            moves = moves && r.downloadsVisibleRows(firstRow, lastRow) && firstRow == k && lastRow > firstRow;
+        }
+        check(moves, "downloads: the list scrolls on under a laser that rests on a row");
+        settle(6);
+        viewFull("long_scrolled");
+        r.scrollDownloadsTo(0.0f);
+        lift();
     }
 }
 

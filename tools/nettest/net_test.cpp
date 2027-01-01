@@ -1391,6 +1391,108 @@ void folderFileTests(const Target& t) {
               tag + "the resumed file is fetched and the folder completes whole", ended ? join(diffs) : "timeout");
     }
 
+    // 1b. A file resumed on its row comes right after the running one, before the files that wait
+    //     further down the list (not in another pass when everything else is done). The whole folder
+    //     is paused while the command is given, so no file can finish in between.
+    {
+        makeTree();
+        Browser b;
+        b.setDownloadDir(out.string());
+        b.startDownload(uri, "nt-files", true);
+        // (Paused on its row: the second file of the list. Then the third runs and the fourth waits.)
+        const bool listed = pumpUntil(b, [&] {
+            const Browser::DownloadJob* j = curJob(b);
+            return j != nullptr && !j->listing && j->files.size() == 4;
+        }, 60);
+        b.pauseFile(1);
+        const bool third = listed && pumpUntil(b, [&] {
+            const Browser::DownloadJob* j = curJob(b);
+            return j == nullptr || (j->files[2].state == Browser::kFileActive && j->files[1].state == Browser::kFilePaused);
+        }, 120);
+        b.togglePause();
+        b.resumeFile(1);
+        pumpUntil(b, [&] { return curJob(b) != nullptr && curJob(b)->files[1].state == Browser::kFileWaiting; }, 5);
+        const Browser::DownloadJob* jp = curJob(b);
+        const bool set = third && jp != nullptr && jp->files[2].state == Browser::kFileActive && jp->files[1].state == Browser::kFileWaiting &&
+                         jp->files[3].state == Browser::kFileWaiting && dlmodel::fileStateText(jp->files[1], 0) == "Next" && b.downloadHeld();
+        b.pauseOrResumeDownload();
+        int secondAt = -1, fourthAt = -1, step = 0;
+        pumpUntil(b, [&] {
+            const Browser::DownloadJob* j = curJob(b);
+            if (j == nullptr) return true;
+            ++step;
+            if (secondAt < 0 && j->files[1].state != Browser::kFileWaiting) secondAt = step;
+            if (fourthAt < 0 && j->files[3].state != Browser::kFileWaiting) fourthAt = step;
+            return secondAt >= 0 && fourthAt >= 0;
+        }, 120);
+        check(set && secondAt > 0 && (fourthAt < 0 || secondAt < fourthAt),
+              tag + "a file resumed on its row is fetched right after the running one",
+              "second at " + std::to_string(secondAt) + ", fourth at " + std::to_string(fourthAt));
+        const bool ended = waitRunEnd(b, 180);
+        const Browser::DownloadJob* jf = jobOf(b, uri);
+        std::vector<std::string> diffs;
+        if (ended && jf != nullptr && jf->state == 1) diffTrees(src, dst, "", diffs);
+        check(ended && jf != nullptr && jf->state == 1 && diffs.empty() && filesUnder(dst, true).empty(),
+              tag + "the folder completes whole in the new order", ended ? join(diffs) : "timeout");
+    }
+    // 1c. Paused as a whole while the folder is still being read, and resumed with the same button.
+    {
+        makeTree();
+        Browser b;
+        b.setDownloadDir(out.string());
+        b.startDownload(uri, "nt-files", true);
+        b.pauseOrResumeDownload();
+        const bool early = b.downloadPaused() && filesUnder(dst, false).empty() && filesUnder(dst, true).empty();
+        const bool listed = pumpUntil(b, [&] {
+            const Browser::DownloadJob* j = curJob(b);
+            return j != nullptr && !j->listing && j->files.size() == 4;
+        }, 60);
+        pumpUntil(b, [] { return false; }, 0.5);  // (time in which a file would start)
+        countStates(b);
+        const bool held = listed && b.downloadHeld() && waiting == 4 && filesUnder(dst, true).empty();
+        check(early && held, tag + "a folder paused while it is being read is read on, and no file starts");
+        b.pauseOrResumeDownload();
+        const bool goesOn = !b.downloadHeld() && !b.downloadPaused();
+        const bool ended = waitRunEnd(b, 180);
+        const Browser::DownloadJob* jf = jobOf(b, uri);
+        std::vector<std::string> diffs;
+        if (ended && jf != nullptr && jf->state == 1) diffTrees(src, dst, "", diffs);
+        check(goesOn && ended && jf != nullptr && jf->state == 1 && diffs.empty(),
+              tag + "resumed with the same button, it downloads whole", ended ? join(diffs) : "timeout");
+    }
+    // 1d. The player closes: the stop itself does not wait, the finished files stay, the unfinished
+    //     one goes, and the wait afterwards is over at once.
+    {
+        makeTree();
+        Browser b;
+        b.setDownloadDir(out.string());
+        b.startDownload(uri, "nt-files", true);
+        const bool one = pumpUntil(b, [&] { return curJob(b) == nullptr || !filesUnder(dst, false).empty(); }, 60);
+        const std::string flying = catchInFlight(b, 30);
+        const auto ms = [](std::chrono::steady_clock::time_point t0) {
+            return static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count());
+        };
+        const auto t0 = std::chrono::steady_clock::now();
+        b.beginShutdownDownloads();
+        const int told = ms(t0);
+        // (No poll() meanwhile: the closing player does not either.)
+        // (What the frames ask for meanwhile never waits for the files being removed.)
+        int slowest = 0;
+        for (int k = 0; k < 5000 && b.downloadActive(); ++k) {
+            const auto t = std::chrono::steady_clock::now();
+            b.downloadHeld();
+            slowest = std::max(slowest, ms(t));
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        const bool over = !b.downloadActive();
+        const auto t1 = std::chrono::steady_clock::now();
+        b.shutdownDownloads();
+        const int joined = ms(t1);
+        check(one && !flying.empty() && over && told < 100 && joined < 100 && slowest < 100 && !filesUnder(dst, false).empty() && filesUnder(dst, true).empty(),
+              tag + "closing: told to stop without waiting, finished files stay, the unfinished one goes",
+              "told in " + std::to_string(told) + " ms, over after " + std::to_string(ms(t0)) + " ms");
+    }
+
     // 2. The running file paused on its row: its .part stays, the next file starts, and a resume
     //    goes on where the part ends when the source has not changed (size and mtime re-read).
     {

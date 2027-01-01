@@ -232,6 +232,10 @@ public:
     // Sets exitRequested when the runtime asks the app to quit.
     bool pollEvents(bool& exitRequested);
     bool sessionRunning() const { return sessionRunning_; }
+    // The player closes: an empty frame takes its picture out of the headset, then the session is ended
+    // properly. For a second at most; nothing when the headset is off (the runtime may hand out no
+    // frames then). No frame is rendered after this.
+    void leaveSession();
     bool sessionFocused() const { return sessionState_ == XR_SESSION_STATE_FOCUSED; }
 
     // Callback invoked once per view when the frame should be rendered.
